@@ -3,6 +3,9 @@ from pydantic import ValidationError
 from triagegraph.models import Alert, Classification
 from triagegraph.generate_alerts import GeneratorConfig, generate_alerts
 from triagegraph.tools import lookup_ip_reputation, search_past_incidents, map_to_mitre
+from triagegraph.graph import triage_graph
+from triagegraph.graph_nodes import route_by_severity
+
 
 #we need this to avoid writing code repititively
 def valid_alert_data() -> dict:
@@ -79,3 +82,17 @@ def test_search_past_incidents_returns_list():
     result = search_past_incidents.invoke({"event_type": "brute_force"})
     assert isinstance(result, list)
     assert all(r["event_type"] == "brute_force" for r in result)
+
+def test_route_by_severity_low_goes_to_auto_close():
+    state = {"severity": "low"}
+    assert route_by_severity(state) == "auto_close"
+
+
+def test_route_by_severity_high_goes_to_propose():
+    state = {"severity": "high"}
+    assert route_by_severity(state) == "propose_action"
+
+
+def test_route_by_severity_critical_goes_to_propose():
+    state = {"severity": "critical"}
+    assert route_by_severity(state) == "propose_action"
