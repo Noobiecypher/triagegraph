@@ -342,12 +342,28 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                                   queue_path=settings.queue_path)
         except NotAwaitingReview:
             raise HTTPException(409, "this alert is not waiting for review")
+        alert = values.get("alert_raw") or {}
         on_event("reviewed", alert_id=alert_id, decision=body.decision,
                  status=values.get("status"), reviewer=body.reviewer,
+                 event_type=alert.get("event_type"), source_ip=alert.get("source_ip"),
+                 proposed_action=values.get("proposed_action"),
                  execution_result=values.get("execution_result"))
         return {"id": alert_id, "status": values.get("status"),
                 "execution_result": values.get("execution_result"),
                 "triage": _triage_view(values)}
+
+    @app.get("/api/decisions")
+    def decisions(
+        limit: int = Query(50, ge=1, le=500),
+        before: float | None = Query(None, description="decided_at of the last row seen"),
+    ):
+        """The audit log of human decisions, newest first."""
+        with open_queue() as queue:
+            items = [dict(r) for r in queue.decisions(limit, before)]
+        return {
+            "items": items,
+            "next_before": items[-1]["decided_at"] if len(items) == limit else None,
+        }
 
     @app.get("/api/dead-letter")
     def dead_letter(limit: int = Query(50, ge=1, le=500)):

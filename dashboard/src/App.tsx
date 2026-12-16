@@ -1,10 +1,10 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import { api, eventAlertId, useEvents } from "./api";
-import type { Health, LiveEvent, QueueRow, ReviewItem, Stats } from "./api";
+import type { Decision, Health, LiveEvent, QueueRow, ReviewItem, Stats } from "./api";
 import { AlertDetailPanel } from "./AlertDetail";
 import { ago, clock, humanize, sentence } from "./format";
 
-type Tab = "review" | "all";
+type Tab = "review" | "all" | "decisions";
 type Row = QueueRow & Partial<ReviewItem>;
 
 export function App() {
@@ -13,15 +13,16 @@ export function App() {
   const [tab, setTab] = useState<Tab>("review");
   const [reviews, setReviews] = useState<ReviewItem[]>([]);
   const [alerts, setAlerts] = useState<QueueRow[]>([]);
+  const [decisions, setDecisions] = useState<Decision[]>([]);
   const [selected, setSelected] = useState<string | null>(null);
   const [feed, setFeed] = useState<LiveEvent[]>([]);
   const [detailVersion, setDetailVersion] = useState(0);
   const [error, setError] = useState<string | null>(null);
 
   const refresh = useCallback(() => {
-    Promise.all([api.reviews(), api.alerts(), api.stats()])
-      .then(([r, a, s]) => {
-        setReviews(r.items); setAlerts(a.items); setStats(s); setError(null);
+    Promise.all([api.reviews(), api.alerts(), api.stats(), api.decisions()])
+      .then(([r, a, s, d]) => {
+        setReviews(r.items); setAlerts(a.items); setStats(s); setDecisions(d.items); setError(null);
       })
       .catch((e) => setError(String(e)));
   }, []);
@@ -59,7 +60,7 @@ export function App() {
     if (e.type !== "node" && e.type !== "started") scheduleRefresh();
   });
 
-  const list: Row[] = tab === "review" ? reviews : alerts;
+  const list: Row[] = tab === "review" ? reviews : tab === "all" ? alerts : [];
 
   return (
     <div className="app">
@@ -87,8 +88,13 @@ export function App() {
             <button role="tab" aria-selected={tab === "all"} onClick={() => setTab("all")}>
               All alerts
             </button>
+            <button role="tab" aria-selected={tab === "decisions"} onClick={() => setTab("decisions")}>
+              Decisions
+            </button>
           </div>
-          {list.length === 0 && (
+          {tab === "decisions"
+            ? <DecisionLog items={decisions} selected={selected} onSelect={setSelected} />
+            : list.length === 0 && (
             <p className="empty">
               {tab === "review"
                 ? "Nothing to decide. The agent puts alerts here when it needs you."
@@ -150,6 +156,35 @@ export function App() {
   );
 }
 
+function DecisionLog({ items, selected, onSelect }:
+    { items: Decision[]; selected: string | null; onSelect: (id: string) => void }) {
+  if (items.length === 0)
+    return <p className="empty">No decisions yet. Every approve and reject is recorded here.</p>;
+  return (
+    <ul className="strips">
+      {items.map((d) => (
+        <li key={`${d.alert_id}-${d.decided_at}`}>
+          <button className="strip" data-tone={d.status} aria-current={d.alert_id === selected}
+                  onClick={() => onSelect(d.alert_id)}>
+            <span className="strip-head">
+              <span className="strip-type">{d.decision === "approve" ? "Approved" : "Rejected"}</span>
+              <span className="strip-ip">{d.action ? `${humanize(d.action)} ${d.target}` : "no action"}</span>
+            </span>
+            <span className="strip-line">
+              {d.event_type ? `${sentence(d.event_type)} from ${d.source_ip}` : d.alert_id}
+              {d.note && `: “${d.note}”`}
+            </span>
+            <span className="strip-meta">
+              <span>by {d.reviewer || "unknown"}</span>
+              <span className="age">{ago(d.decided_at)}</span>
+            </span>
+          </button>
+        </li>
+      ))}
+    </ul>
+  );
+}
+
 function Readout({ stats }: { stats: Stats }) {
   const c = stats.counts;
   const items: [string, number | string][] = [
@@ -178,7 +213,11 @@ function describe(e: LiveEvent): string {
     case "duplicate": return `Folded a repeat of ${who}`;
     case "started": return `${d.worker} started on ${humanize(d.event_type)}`;
     case "finished": return `Finished: ${d.outcome} in ${d.seconds}s`;
-    case "reviewed": return `${d.reviewer || "Someone"} ${d.decision === "approve" ? "approved" : "rejected"} an action`;
+    case "reviewed": {
+      const what = d.proposed_action
+        ? `${humanize(d.proposed_action.action)} ${d.proposed_action.target}` : "an action";
+      return `${d.reviewer || "Someone"} ${d.decision === "approve" ? "approved" : "rejected"} ${what}`;
+    }
     case "error": return `Error: ${d.error}. Next: ${d.next}`;
     case "llm_paused": return `Model unavailable, pausing ${d.seconds}s`;
     case "invalid": return "Ignored a malformed line";

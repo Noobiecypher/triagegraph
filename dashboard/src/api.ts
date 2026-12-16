@@ -31,6 +31,21 @@ export type ReviewItem = QueueRow & {
   proposed_action: Proposal | null;
 };
 
+/** One row of the audit log of human decisions. */
+export type Decision = {
+  decided_at: number;
+  alert_id: string;
+  event_type: string | null;
+  source_ip: string | null;
+  decision: "approve" | "reject";
+  reviewer: string;
+  note: string;
+  action: string | null;
+  target: string | null;
+  status: string;
+  execution_result: string | null;
+};
+
 export type TraceStep = {
   node: string;
   summary: string;
@@ -110,6 +125,7 @@ export const api = {
   alerts: (status?: string) =>
     request<{ items: QueueRow[] }>(`/api/alerts?limit=100${status ? `&status=${status}` : ""}`),
   reviews: () => request<{ items: ReviewItem[] }>("/api/reviews"),
+  decisions: () => request<{ items: Decision[] }>("/api/decisions?limit=200"),
   alert: (id: string) => request<AlertDetail>(`/api/alerts/${encodeURIComponent(id)}`),
   review: (id: string, decision: "approve" | "reject", note: string,
            reviewer: string, apiKey: string) =>

@@ -68,6 +68,21 @@ CREATE TABLE IF NOT EXISTS usage (          -- LLM cost of triaging each alert
     invalid_outputs INTEGER NOT NULL
 );
 
+CREATE TABLE IF NOT EXISTS decisions (      -- every human approve/reject; append-only
+    decided_at       REAL NOT NULL,
+    alert_id         TEXT NOT NULL,
+    event_type       TEXT,
+    source_ip        TEXT,
+    decision         TEXT NOT NULL,      -- approve | reject
+    reviewer         TEXT NOT NULL,
+    note             TEXT NOT NULL,
+    action           TEXT,               -- what the agent proposed
+    target           TEXT,
+    status           TEXT NOT NULL,      -- resolved | rejected
+    execution_result TEXT
+);
+CREATE INDEX IF NOT EXISTS idx_decided ON decisions (decided_at);
+
 CREATE TABLE IF NOT EXISTS ingest_offsets (  -- how far into each file we've read
     path   TEXT PRIMARY KEY,
     offset INTEGER NOT NULL
@@ -248,6 +263,19 @@ class AlertQueue:
             "SELECT * FROM usage WHERE alert_id = ?", (alert_id,)).fetchone()
         return dict(row) if row else None
 
+    DECISION_FIELDS = ("alert_id", "event_type", "source_ip", "decision", "reviewer",
+                       "note", "action", "target", "status", "execution_result")
+
+    def record_decision(self, **fields) -> dict:
+        """Append a human decision to the audit log. Rows are never updated."""
+        row = {"decided_at": time.time(), **{f: fields.get(f) for f in self.DECISION_FIELDS}}
+        with self.conn:
+            self.conn.execute(
+                f"INSERT INTO decisions ({', '.join(row)}) VALUES ({', '.join('?' * len(row))})",
+                tuple(row.values()),
+            )
+        return row
+
     # ── reading ──────────────────────────────────────────────────
 
     def get(self, alert_id: str) -> sqlite3.Row | None:
@@ -282,6 +310,13 @@ class AlertQueue:
         return self.conn.execute(
             "SELECT * FROM alerts WHERE duplicate_of = ? "
             "ORDER BY received_at LIMIT ?", (alert_id, limit),
+        ).fetchall()
+
+    def decisions(self, limit: int = 50, before: float | None = None) -> list[sqlite3.Row]:
+        """Newest first; page with `before` = decided_at of the last row seen."""
+        return self.conn.execute(
+            "SELECT * FROM decisions WHERE decided_at < ? ORDER BY decided_at DESC LIMIT ?",
+            (before if before is not None else float("inf"), limit),
         ).fetchall()
 
     def dead_letters(self, limit: int = 50) -> list[sqlite3.Row]:

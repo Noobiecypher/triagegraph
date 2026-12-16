@@ -194,8 +194,10 @@ button:disabled { cursor: progress; opacity: .6; }
 .log h2 { font: 600 1.05rem var(--narrow); margin-bottom: .5rem; }
 .log li { display: grid; grid-template-columns: 4.5rem 1fr; gap: .5rem; padding: .3rem 0; border-bottom: 1px solid var(--rule); }
 .log time { color: var(--ink-soft); }
-.log button { border: 0; background: none; padding: 0; text-align: left; }
-.log button:hover { color: var(--signal); text-decoration: underline; }
+/* lines about an alert open it: underlined so they read as links */
+.log button { border: 0; background: none; padding: 0; text-align: left;
+              text-decoration: underline; text-decoration-color: var(--rule); text-underline-offset: .2em; }
+.log button:hover { color: var(--signal); text-decoration-color: currentColor; }
 .log [data-kind="error"], .log [data-kind="llm_paused"] { color: var(--critical); }
 .log [data-kind="finished"], .log [data-kind="reviewed"] { font-weight: 600; }
 

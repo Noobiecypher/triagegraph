@@ -133,6 +133,12 @@ def test_triage_then_approve_resolves(live_client):
     assert after["triage"]["reviewed_by"] == "dana"
     assert live_client.get("/api/reviews").json()["items"] == []
 
+    [d] = live_client.get("/api/decisions").json()["items"]
+    assert (d["alert_id"], d["decision"], d["reviewer"], d["note"]) == (a["id"], "approve", "dana", "confirmed")
+    assert (d["event_type"], d["source_ip"]) == (a["event_type"], a["source_ip"])
+    assert (d["action"], d["status"]) == ("block_ip", "resolved")
+    assert d["execution_result"].startswith("[SIMULATED]")
+
 
 def test_reject_does_nothing(live_client):
     a = alert()
@@ -141,6 +147,8 @@ def test_reject_does_nothing(live_client):
     r = live_client.post(f"/api/alerts/{a['id']}/review", json={"decision": "reject"})
     assert r.json()["status"] == "rejected"
     assert r.json()["execution_result"] is None
+    [d] = live_client.get("/api/decisions").json()["items"]
+    assert (d["decision"], d["status"], d["execution_result"]) == ("reject", "rejected", None)
 
 
 def test_second_review_conflicts(live_client):
@@ -167,6 +175,7 @@ def test_concurrent_approvals_execute_once(live_client, fake_llm):
     for t in threads:
         t.join()
     assert sorted(codes) == [200, 409, 409, 409]
+    assert len(live_client.get("/api/decisions").json()["items"]) == 1
 
 
 def test_review_validation(client):

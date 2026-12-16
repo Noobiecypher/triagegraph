@@ -2,8 +2,8 @@
 The human side of triage: approving or rejecting a paused alert.
 
 One implementation shared by the CLI and the API, so both record a
-decision the same way: resume the graph, then mirror the result into the
-live queue if the real-time pipeline handled that alert.
+decision the same way: resume the graph, append it to the decisions audit
+log, and mark the live queue row if the real-time pipeline handled it.
 """
 import threading
 from pathlib import Path
@@ -51,16 +51,26 @@ def review_alert(graph, alert_id: str, decision: str, note: str = "",
         )
         values = graph.get_state(config).values
 
-    _mirror_to_queue(alert_id, values, queue_path)
+    _record(alert_id, decision, values, queue_path)
     return values
 
 
-def _mirror_to_queue(alert_id: str, values: dict, queue_path: Path) -> None:
-    """If the real-time pipeline queued this alert, record the decision there too."""
-    if not queue_path.exists():
-        return
+def _record(alert_id: str, decision: str, values: dict, queue_path: Path) -> None:
+    """
+    Append the decision to the audit log, and if the real-time pipeline
+    queued this alert, mark its queue row finished too.
+    """
+    alert = values.get("alert_raw") or {}
+    proposal = values.get("proposed_action") or {}
     queue = AlertQueue(queue_path)
     try:
+        queue.record_decision(
+            alert_id=alert_id, event_type=alert.get("event_type"),
+            source_ip=alert.get("source_ip"), decision=decision,
+            reviewer=values.get("reviewed_by", ""), note=values.get("reviewer_note", ""),
+            action=proposal.get("action"), target=proposal.get("target"),
+            status=values["status"], execution_result=values.get("execution_result"),
+        )
         if queue.get(alert_id):
             by = f" by {values['reviewed_by']}" if values.get("reviewed_by") else ""
             note = values.get("reviewer_note") or "no note"
