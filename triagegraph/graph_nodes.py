@@ -198,7 +198,8 @@ def human_review_node(state: TriageState) -> dict:
 
     interrupt() saves the whole state to the checkpointer and stops. The
     payload is what the reviewer sees. When someone resumes the graph with
-    Command(resume={"decision": "approve" | "reject", "note": "..."}),
+    Command(resume={"decision": "approve" | "reject", "note": "...",
+    "reviewer": "who"}),
     this node runs again from the top and interrupt() returns that value.
 
     Anything other than an explicit "approve" counts as a rejection:
@@ -220,6 +221,7 @@ def human_review_node(state: TriageState) -> dict:
     return {
         "approved":      approved,
         "reviewer_note": str(decision.get("note", "")),
+        "reviewed_by":   str(decision.get("reviewer", "")),
         "status":        "awaiting_review" if approved else "rejected",
     }
 

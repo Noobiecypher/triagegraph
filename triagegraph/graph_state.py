@@ -44,6 +44,7 @@ class TriageState(TypedDict, total = False):
     # filled by human_review_node (the interrupt)
     approved: bool
     reviewer_note: str
+    reviewed_by: str
 
     # filled by execute_action_node
     execution_result: str

@@ -15,9 +15,10 @@ import argparse
 import json
 from pathlib import Path
 
-from langgraph.types import Command
+import getpass
+
 from triagegraph.graph import open_graph, thread_config
-from triagegraph.realtime.queue import AlertQueue, DEFAULT_QUEUE_PATH
+from triagegraph.review import NotAwaitingReview, review_alert
 
 ALERTS_PATH = Path(__file__).parent.parent / "data" / "alerts_60.json"
 
@@ -70,33 +71,15 @@ def cmd_show(graph, args) -> None:
 
 
 def cmd_review(graph, args) -> None:
-    config = thread_config(args.alert_id)
-    if not graph.get_state(config).interrupts:
+    try:
+        values = review_alert(graph, args.alert_id, args.decision,
+                              note=args.note, reviewer=args.reviewer)
+    except NotAwaitingReview:
         print("That alert is not waiting for review.")
         return
-    graph.invoke(
-        Command(resume={"decision": args.decision, "note": args.note}),
-        config,
-    )
-    values = graph.get_state(config).values
-    _update_live_queue(args.alert_id, values)
     print(_summary(values))
     if values.get("execution_result"):
         print(values["execution_result"])
-
-
-def _update_live_queue(alert_id: str, values: dict) -> None:
-    """If the real-time pipeline queued this alert, record the decision there too."""
-    if not DEFAULT_QUEUE_PATH.exists():
-        return
-    queue = AlertQueue(DEFAULT_QUEUE_PATH)
-    try:
-        if queue.get(alert_id):
-            note = values.get("reviewer_note") or "no note"
-            queue.finish(alert_id, values["status"],
-                         f"human {values['status']}: {note}")
-    finally:
-        queue.close()
 
 
 def main() -> None:
@@ -119,6 +102,8 @@ def main() -> None:
     p.add_argument("alert_id")
     p.add_argument("decision", choices=["approve", "reject"])
     p.add_argument("--note", default="")
+    p.add_argument("--reviewer", default=getpass.getuser(),
+                   help="who made the decision (default: your login name)")
     p.set_defaults(fn=cmd_review)
 
     args = parser.parse_args()

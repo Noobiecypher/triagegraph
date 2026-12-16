@@ -9,3 +9,5 @@ tempCodeRunnerFile.py
 data/raw/
 data/attack_index/
 data/live/
+*.db-wal
+*.db-shm

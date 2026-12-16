@@ -30,15 +30,19 @@ def _noop(kind: str, **data) -> None:
     pass
 
 
-def ingest_line(queue: AlertQueue, line: str, on_event: EventFn = _noop) -> None:
-    """Validate, pre-filter, deduplicate, and store one log line."""
+def ingest_line(queue: AlertQueue, line: str, on_event: EventFn = _noop) -> str:
+    """
+    Validate, pre-filter, deduplicate, and store one log line.
+    Returns what happened: invalid | rule_closed | duplicate | queued,
+    or "already_seen" if this alert id was ingested before.
+    """
     try:
         raw = json.loads(line)
         Alert.model_validate(raw)          # reject anything malformed
     except (json.JSONDecodeError, ValidationError) as e:
         queue.dead_letter(line, str(e)[:500])
-        on_event("invalid", line=line[:120])
-        return
+        on_event("invalid", line=line[:120], error=str(e)[:300])
+        return "invalid"
 
     decision = prefilter.decide(raw)
     key = prefilter.dedup_key(raw)
@@ -47,7 +51,8 @@ def ingest_line(queue: AlertQueue, line: str, on_event: EventFn = _noop) -> None
         if queue.add(raw, priority=decision.priority, status="rule_closed",
                      dedup_key=key, outcome=decision.reason):
             on_event("rule_closed", alert=raw, reason=decision.reason)
-        return
+            return "rule_closed"
+        return "already_seen"
 
     parent = queue.find_active_duplicate(
         key, since=time.time() - prefilter.DEDUP_WINDOW_SECONDS
@@ -57,10 +62,13 @@ def ingest_line(queue: AlertQueue, line: str, on_event: EventFn = _noop) -> None
                      dedup_key=key, duplicate_of=parent,
                      outcome=f"duplicate of {parent}"):
             on_event("duplicate", alert=raw, parent=parent)
-        return
+            return "duplicate"
+        return "already_seen"
 
     if queue.add(raw, priority=decision.priority, status="queued", dedup_key=key):
         on_event("queued", alert=raw, priority=decision.priority)
+        return "queued"
+    return "already_seen"
 
 
 def ingest_available(queue: AlertQueue, log_path: Path,

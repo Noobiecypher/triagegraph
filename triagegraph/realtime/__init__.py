@@ -6,5 +6,6 @@ Real-time pipeline: alerts stream in, get queued, and workers triage them.
     prefilter.py cheap rules that run before any LLM call
     queue.py     durable, priority-ordered work queue in SQLite
     worker.py    pulls from the queue and runs the triage graph
-    live.py      runs ingester + workers together and prints what happens
+    pipeline.py  starts ingester + workers (+ stream) as one unit
+    live.py      runs the pipeline in a terminal and prints what happens
 """

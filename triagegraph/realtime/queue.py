@@ -229,6 +229,40 @@ class AlertQueue:
             "SELECT * FROM alerts WHERE id = ?", (alert_id,)
         ).fetchone()
 
+    def list_alerts(self, statuses: list[str] | None = None,
+                    event_type: str | None = None, limit: int = 50,
+                    before: float | None = None) -> list[sqlite3.Row]:
+        """
+        Newest first. Page with `before`: pass the received_at of the last
+        row you got to fetch the next page.
+        """
+        where, args = [], []
+        if statuses:
+            where.append(f"status IN ({','.join('?' * len(statuses))})")
+            args += statuses
+        if event_type:
+            where.append("event_type = ?")
+            args.append(event_type)
+        if before is not None:
+            where.append("received_at < ?")
+            args.append(before)
+        sql = "SELECT * FROM alerts"
+        if where:
+            sql += " WHERE " + " AND ".join(where)
+        sql += " ORDER BY received_at DESC LIMIT ?"
+        return self.conn.execute(sql, (*args, limit)).fetchall()
+
+    def duplicates_of(self, alert_id: str, limit: int = 100) -> list[sqlite3.Row]:
+        return self.conn.execute(
+            "SELECT * FROM alerts WHERE duplicate_of = ? "
+            "ORDER BY received_at LIMIT ?", (alert_id, limit),
+        ).fetchall()
+
+    def dead_letters(self, limit: int = 50) -> list[sqlite3.Row]:
+        return self.conn.execute(
+            "SELECT * FROM dead_letter ORDER BY received_at DESC LIMIT ?", (limit,)
+        ).fetchall()
+
     def stats(self) -> dict:
         """Counts per status plus the two numbers that say 'are we keeping up?'."""
         counts = dict(self.conn.execute(
