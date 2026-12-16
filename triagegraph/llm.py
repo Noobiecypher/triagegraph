@@ -11,11 +11,20 @@ Set LLM_PROVIDER in .env:
 Every node calls get_llm(), so switching here switches everything, and
 evals can compare providers by changing one variable.
 """
+import logging
 import os
+
 from dotenv import load_dotenv
+from langchain_core.callbacks import dispatch_custom_event
+from langchain_core.exceptions import OutputParserException
 from langchain_core.rate_limiters import InMemoryRateLimiter
+from pydantic import ValidationError
+
+from triagegraph.usage import INVALID_OUTPUT_EVENT
 
 load_dotenv()
+
+log = logging.getLogger("triagegraph.llm")
 
 PROVIDER = os.getenv("LLM_PROVIDER", "ollama").lower()
 
@@ -78,3 +87,43 @@ def get_llm():
 def describe() -> str:
     """Which model is in use, for logs and eval reports."""
     return f"ollama:{OLLAMA_MODEL}" if PROVIDER == "ollama" else f"gemini:{GEMINI_MODEL}"
+
+
+# ── structured calls that survive bad answers ───────────────────
+
+# What a model can get wrong in a structured answer: unparseable JSON, a
+# missing field, a value outside the schema (confidence 1.7, severity
+# "severe"). Connection errors and timeouts are NOT caught here: the
+# worker's retry and circuit breaker deal with those.
+
+INVALID_OUTPUT_ERRORS = (OutputParserException, ValidationError)
+STRUCTURED_ATTEMPTS = 2
+
+
+def invoke_structured(schema, inputs, fallback, prompt=None):
+    """
+    Ask for an answer matching `schema`, retrying once on an invalid one.
+    `inputs` are the prompt template's variables, or a list of messages
+    when there is no template.
+    If both attempts fail, return fallback(error): a safe default that
+    sends the alert to a human, so garbage never closes or acts on anything.
+    """
+    chain = get_llm().with_structured_output(schema)
+    if prompt is not None:
+        chain = prompt | chain
+    error: Exception | None = None
+    for attempt in range(1, STRUCTURED_ATTEMPTS + 1):
+        try:
+            result = chain.invoke(inputs)
+            if isinstance(result, schema):
+                return result
+            error = OutputParserException(f"expected {schema.__name__}, got {result!r}")
+        except INVALID_OUTPUT_ERRORS as e:
+            error = e
+        log.warning(
+            "invalid %s from model (attempt %d): %s", schema.__name__, attempt, error)
+        try:
+            dispatch_custom_event(INVALID_OUTPUT_EVENT, {"schema": schema.__name__})
+        except RuntimeError:          # called outside a graph run: nobody to tell
+            pass
+    return fallback(error)

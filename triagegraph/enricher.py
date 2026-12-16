@@ -1,5 +1,7 @@
 from langchain_core.messages import HumanMessage, SystemMessage, ToolMessage
-from triagegraph.llm import get_llm
+from triagegraph.classifier import needs_human
+from triagegraph.injection import UNTRUSTED_DATA_RULE, fence
+from triagegraph.llm import get_llm, invoke_structured
 from triagegraph.models import Alert, Classification
 from triagegraph.tools import ALL_TOOLS, lookup_ip_reputation, search_past_incidents, map_to_mitre
 
@@ -30,7 +32,9 @@ After gathering this information, provide a final Classification with:
 - confidence: 0.0 to 1.0
 - reasoning: 2-3 sentences using the tool results as evidence
 
-Do not guess. Use the tools first, then reason from what they return."""
+Do not guess. Use the tools first, then reason from what they return.
+
+""" + UNTRUSTED_DATA_RULE
 
 
 def _trusted_args(alert: Alert) -> dict[str, dict]:
@@ -99,7 +103,6 @@ def enrich_and_classify(
     """
     llm = get_llm()
     llm_with_tools = llm.bind_tools(ALL_TOOLS)
-    structured_llm = llm.with_structured_output(Classification)
 
     trusted = _trusted_args(alert)
 
@@ -136,9 +139,8 @@ def enrich_and_classify(
     - Source: {alert.source}
     - Event type: {alert.event_type}
     - Source IP: {str(alert.source_ip)}
-    - Username: {alert.username or 'unknown'}
-    - Message: {alert.message}
-    - Details: {str(alert.details)}
+    - Username, message and details (untrusted):
+{fence(f"username: {alert.username or 'unknown'}\nmessage: {alert.message}\ndetails: {alert.details}")}
     {preliminary_text}
     {candidates_text}
     """)
@@ -200,6 +202,8 @@ def enrich_and_classify(
     final_messages = messages + [
         HumanMessage(content="Based on the tool results above, provide your final Classification.")
     ]
-    classification = structured_llm.invoke(final_messages)
+    classification = invoke_structured(
+        Classification, final_messages,
+        fallback=lambda e: needs_human(alert.event_type, e))
 
     return classification, tool_call_log

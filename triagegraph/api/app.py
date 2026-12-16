@@ -12,11 +12,12 @@ is pushed to connected browsers over Server-Sent Events.
     GET  /api/events                 SSE stream of live events
     GET  /api/alerts                 list, newest first (?status=&event_type=&before=)
     POST /api/alerts                 submit one alert (a SIEM webhook)
-    GET  /api/alerts/{id}            queue record + full triage state + duplicates
+    GET  /api/alerts/{id}            queue record, triage state, node trace, LLM usage
     GET  /api/reviews                alerts paused for a human, most severe first
     POST /api/alerts/{id}/review     approve or reject
     GET  /api/dead-letter            lines that were not valid alerts
 
+The built dashboard is served at / when dashboard/dist exists.
 Settings come from the environment (see .env.example, TRIAGE_*).
 Write endpoints need the X-API-Key header when TRIAGE_API_KEY is set.
 """
@@ -33,6 +34,7 @@ import httpx
 from fastapi import Depends, FastAPI, Header, HTTPException, Query, Request
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import StreamingResponse
+from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field, ValidationError
 
 from triagegraph import llm
@@ -43,7 +45,9 @@ from triagegraph.realtime.ingest import DEFAULT_LOG_PATH, ingest_line
 from triagegraph.realtime.pipeline import Pipeline
 from triagegraph.realtime.queue import AlertQueue, DEFAULT_QUEUE_PATH
 from triagegraph.review import NotAwaitingReview, review_alert
+from triagegraph.trace import build_trace
 
+DASHBOARD_DIST = Path(__file__).resolve().parents[2] / "dashboard" / "dist"
 SEVERITY_RANK = {"critical": 0, "high": 1, "medium": 2, "low": 3}
 KEEPALIVE_SECONDS = 15      # an SSE comment this often keeps proxies from closing idle streams
 
@@ -282,6 +286,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         with open_queue() as queue:
             row = queue.get(alert_id)
             duplicates = queue.duplicates_of(alert_id) if row else []
+            usage = queue.get_usage(alert_id)
         snapshot = app.state.graph.get_state(thread_config(alert_id))
         if row is None and not snapshot.values:
             raise HTTPException(404, "no such alert")
@@ -293,6 +298,8 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             "queue": _row_summary(row) if row else None,
             "triage": _triage_view(snapshot.values) if snapshot.values else None,
             "awaiting_review": bool(snapshot.interrupts),
+            "trace": build_trace(app.state.graph, alert_id) if snapshot.values else [],
+            "usage": usage,
             "duplicates": [_row_summary(d) for d in duplicates],
         }
 
@@ -346,6 +353,11 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     def dead_letter(limit: int = Query(50, ge=1, le=500)):
         with open_queue() as queue:
             return {"items": [dict(r) for r in queue.dead_letters(limit)]}
+
+    # the built dashboard (cd dashboard && npm run build), if present;
+    # mounted last so every /api route above takes precedence
+    if DASHBOARD_DIST.is_dir():
+        app.mount("/", StaticFiles(directory=DASHBOARD_DIST, html=True), name="dashboard")
 
     return app
 

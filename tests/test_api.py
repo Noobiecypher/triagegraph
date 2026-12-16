@@ -112,6 +112,9 @@ def test_triage_then_approve_resolves(live_client):
     assert body["awaiting_review"] is True
     assert body["triage"]["severity"] == "high"
     assert body["triage"]["ip_reputation"]          # direct mode gathered evidence
+    assert [s["node"] for s in body["trace"]][-2:] == ["propose_action", "human_review"]
+    assert body["trace"][-1]["waiting"] is True
+    assert body["usage"]["llm_calls"] == 0          # fake LLM
 
     reviews = live_client.get("/api/reviews").json()["items"]
     assert [r["id"] for r in reviews] == [a["id"]]
@@ -271,10 +274,16 @@ def test_pipeline_events_published(live_client):
     live_client.post("/api/alerts", json=a)
     wait_for_status(live_client, a["id"], {"awaiting_review"})
     live_client.post(f"/api/alerts/{a['id']}/review", json={"decision": "approve"})
-    kinds = [e["type"] for e in bus._history
-             if e["data"].get("alert_id") == a["id"]
-             or e["data"].get("alert", {}).get("id") == a["id"]]
-    assert kinds == ["queued", "started", "finished", "reviewed"]
+    mine = [e for e in bus._history
+            if e["data"].get("alert_id") == a["id"]
+            or e["data"].get("alert", {}).get("id") == a["id"]]
+    assert [e["type"] for e in mine if e["type"] != "node"] == [
+        "queued", "started", "finished", "reviewed"]
+    assert [e["data"]["node"] for e in mine if e["type"] == "node"] == [
+        "normalize", "retrieve", "evidence", "classify", "router",
+        "propose_action", "human_review"]
+    finished = next(e for e in mine if e["type"] == "finished")
+    assert finished["data"]["usage"]["llm_calls"] == 0     # fake LLM: no real calls
 
 
 def test_close_ends_every_stream_even_a_full_one(monkeypatch):

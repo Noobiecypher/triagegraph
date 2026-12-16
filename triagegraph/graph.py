@@ -17,7 +17,6 @@ from triagegraph.graph_nodes import (
     propose_action_node,
     human_review_node,
     execute_action_node,
-    route_by_severity,
     route_after_review,
 )
 
@@ -80,7 +79,7 @@ def build_graph(checkpointer=None, mode: str | None = None):
     # router looks at severity + confidence and branches
     builder.add_conditional_edges(
         "router",
-        route_by_severity,
+        lambda state: state.get("route", "propose_action"),
         {
             "auto_close":     "auto_close",
             "propose_action": "propose_action",

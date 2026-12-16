@@ -8,7 +8,8 @@ actually appear in the alert. Anything else becomes an escalation.
 from triagegraph.netutil import is_internal_ip
 
 from langchain_core.prompts import ChatPromptTemplate
-from triagegraph.llm import get_llm
+from triagegraph.injection import UNTRUSTED_DATA_RULE, fence
+from triagegraph.llm import invoke_structured
 from triagegraph.models import ProposedAction
 
 SYSTEM_PROMPT = """You are a SOC analyst proposing ONE response action for a triaged alert.
@@ -27,13 +28,15 @@ Rules:
 - The target MUST be an IP or username that appears in the alert below.
 - Prefer the least disruptive action that contains the threat.
 - If the evidence is weak or conflicting, choose escalate.
-- rationale: 1-2 sentences citing the evidence."""
+- rationale: 1-2 sentences citing the evidence.
+
+""" + UNTRUSTED_DATA_RULE
 
 HUMAN_PROMPT = """Alert:
 - Event type: {event_type}
 - Source IP: {source_ip}
-- Username: {username}
-- Message: {message}
+- Username and message (untrusted):
+{untrusted}
 - Other entities in the alert: {other_entities}
 
 Triage verdict:
@@ -105,15 +108,14 @@ def enforce_target(proposal: ProposedAction, state: dict) -> ProposedAction:
 
 
 def propose_response(state: dict) -> ProposedAction:
-    """Ask the LLM for one action, then enforce the target rule."""
-    chain = prompt_template | get_llm().with_structured_output(ProposedAction)
-
+    """Ask the LLM for one action, then enforce the target rule.
+    An unusable answer becomes an escalation."""
     details = state.get("alert_raw", {}).get("details", {}) or {}
-    proposal = chain.invoke({
+    inputs = {
         "event_type":     state.get("event_type"),
         "source_ip":      state.get("source_ip"),
-        "username":       state.get("username"),
-        "message":        state.get("message"),
+        "untrusted":      fence(f"username: {state.get('username')}\n"
+                                f"message: {state.get('message')}"),
         "other_entities": details.get("destination", "none"),
         "severity":       state.get("severity"),
         "confidence":     state.get("confidence"),
@@ -122,5 +124,11 @@ def propose_response(state: dict) -> ProposedAction:
         "ip_reputation":  state.get("ip_reputation", "not looked up"),
         "mitre":          state.get("mitre", "not mapped"),
         "past_count":     len(state.get("past_incidents", []) or []),
-    })
+    }
+    proposal = invoke_structured(
+        ProposedAction, inputs, prompt=prompt_template,
+        fallback=lambda e: ProposedAction(
+            action="escalate", target="soc_tier2",
+            rationale=f"The model returned no valid proposal ({type(e).__name__})."),
+    )
     return enforce_target(proposal, state)

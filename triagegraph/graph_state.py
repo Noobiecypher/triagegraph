@@ -34,7 +34,11 @@ class TriageState(TypedDict, total = False):
     mitre: dict
     tool_call_log: list
 
-    # filled by router / auto_close / propose nodes
+    # filled by router_node
+    route: str               # "auto_close" | "propose_action"
+    route_reason: str        # why, in words (shown in the trace)
+
+    # filled by auto_close / propose nodes
     action: str              # the proposed action name, or "none"
     proposed_action: dict    # ProposedAction as a dict: action, target, rationale
     status: str              # "open" | "auto_closed" | "awaiting_review"

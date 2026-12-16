@@ -3,6 +3,7 @@ from triagegraph.models import Alert
 from triagegraph.classifier import classify_alert
 from triagegraph.enricher import enrich_and_classify, gather_evidence
 from triagegraph.attack_index import search_attack
+from triagegraph.injection import looks_like_injection
 from triagegraph.responder import propose_response
 from langgraph.types import interrupt
 
@@ -10,6 +11,11 @@ from langgraph.types import interrupt
 # this confident. Anything less certain goes to a human instead.
 # Tune this against your eval set (Day 11).
 AUTO_CLOSE_MIN_CONFIDENCE = 0.8
+
+# Never auto-closed, whatever the model says. The model reads text an
+# attacker may have written; these checks read only facts from code.
+NEVER_AUTO_CLOSE_EVENTS = {"brute_force", "malware_beacon", "impossible_travel"}
+BAD_REPUTATIONS = {"malicious", "suspicious"}
 
 # --- node 1: normalise ------------------------------------
 
@@ -147,12 +153,19 @@ def enrich_node(state: TriageState) -> dict:
 
 def router_node(state: TriageState) -> dict:
     """
-    Does not change anything, just prepares state for the conditional edge.
-    The actual routing logic lives in route_by_severity() below.
+    Decide where the alert goes and record why, so the decision shows up
+    in the trace. The conditional edge just reads state["route"].
     """
-    # nothing to compute here, routing is done by the conditional edge
-    # this node exists to make the graph structure explicit
-    return {}
+    blockers = auto_close_blockers(state)
+    route = route_by_severity(state)
+    if route == "auto_close":
+        reason = "low severity, confident verdict, no risk signals"
+    elif blockers:
+        reason = "; ".join(blockers)
+    else:
+        reason = (f"{state.get('severity', 'unknown')} severity at "
+                  f"{state.get('confidence', 0):.0%} confidence needs a human")
+    return {"route": route, "route_reason": reason}
 
 # ── node 5: auto close ───────────────────────────────────────────
 
@@ -250,16 +263,32 @@ def route_after_review(state: TriageState) -> str:
 
 # ── routing function (used by conditional edge in graph.py) ──────
 
+def auto_close_blockers(state: TriageState) -> list[str]:
+    """Facts that forbid auto-closing, however low the model rates the alert."""
+    blockers = []
+    if state.get("event_type") in NEVER_AUTO_CLOSE_EVENTS:
+        blockers.append(f"{state['event_type']} is never auto-closed")
+    reputation = (state.get("ip_reputation") or {}).get("reputation")
+    if reputation in BAD_REPUTATIONS:
+        blockers.append(f"source IP has {reputation} reputation")
+    raw = state.get("alert_raw") or {}
+    if looks_like_injection(raw.get("message"), raw.get("username"),
+                            *(raw.get("details") or {}).values()):
+        blockers.append("alert text looks like a prompt-injection attempt")
+    return blockers
+
+
 def route_by_severity(state: TriageState) -> str:
     """
     Returns the name of the next node.
-    Auto-close ONLY when severity is low AND the classifier is confident.
-    Anything uncertain, or anything missing, goes toward a human:
-    when in doubt, fail toward review, never toward silence.
+    Auto-close ONLY when severity is low AND the classifier is confident
+    AND no risk signal forbids it. Anything uncertain, or anything
+    missing, goes toward a human: fail toward review, never toward silence.
     """
     severity = state.get("severity", "unknown")
     confidence = state.get("confidence", 0.0)
 
-    if severity == "low" and confidence >= AUTO_CLOSE_MIN_CONFIDENCE:
+    if (severity == "low" and confidence >= AUTO_CLOSE_MIN_CONFIDENCE
+            and not auto_close_blockers(state)):
         return "auto_close"
     return "propose_action"

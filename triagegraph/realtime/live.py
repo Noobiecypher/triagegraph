@@ -57,8 +57,13 @@ def print_event(kind: str, **d) -> None:
     elif kind == "started":
         retry = f" (attempt {d['attempt']})" if d["attempt"] > 1 else ""
         _say(f"{d['worker']:<5} {short(d['alert_id'])}  triaging {d['event_type']}{retry}")
+    elif kind == "node":
+        pass                                # too chatty for a terminal; the dashboard shows it
     elif kind == "finished":
-        _say(f"{d['worker']:<5} {short(d['alert_id'])}  {d['outcome']}  [{d['seconds']}s]")
+        u = d.get("usage") or {}
+        _say(f"{d['worker']:<5} {short(d['alert_id'])}  {d['outcome']}  "
+             f"[{d['seconds']}s, {u.get('llm_calls', 0)} LLM calls, "
+             f"{u.get('input_tokens', 0) + u.get('output_tokens', 0)} tokens]")
     elif kind == "error":
         _say(f"{d['worker']:<5} {short(d['alert_id'])}  ERROR {d['error']} -> {d['next']}")
     else:

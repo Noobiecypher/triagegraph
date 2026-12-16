@@ -59,6 +59,15 @@ CREATE TABLE IF NOT EXISTS dead_letter (   -- lines that were not valid alerts
     error       TEXT NOT NULL
 );
 
+CREATE TABLE IF NOT EXISTS usage (          -- LLM cost of triaging each alert
+    alert_id        TEXT PRIMARY KEY,
+    llm_calls       INTEGER NOT NULL,
+    input_tokens    INTEGER NOT NULL,
+    output_tokens   INTEGER NOT NULL,
+    llm_seconds     REAL NOT NULL,
+    invalid_outputs INTEGER NOT NULL
+);
+
 CREATE TABLE IF NOT EXISTS ingest_offsets (  -- how far into each file we've read
     path   TEXT PRIMARY KEY,
     offset INTEGER NOT NULL
@@ -222,6 +231,23 @@ class AlertQueue:
             )
         return cur.rowcount
 
+    def add_usage(self, alert_id: str, usage: dict) -> None:
+        """Add one run's LLM usage (a retried alert adds up across attempts)."""
+        cols = ("llm_calls", "input_tokens", "output_tokens", "llm_seconds",
+                "invalid_outputs")
+        with self.conn:
+            self.conn.execute(
+                f"""INSERT INTO usage VALUES (?,?,?,?,?,?)
+                    ON CONFLICT(alert_id) DO UPDATE SET
+                    {", ".join(f"{c} = {c} + excluded.{c}" for c in cols)}""",
+                (alert_id, *(usage.get(c, 0) for c in cols)),
+            )
+
+    def get_usage(self, alert_id: str) -> dict | None:
+        row = self.conn.execute(
+            "SELECT * FROM usage WHERE alert_id = ?", (alert_id,)).fetchone()
+        return dict(row) if row else None
+
     # ── reading ──────────────────────────────────────────────────
 
     def get(self, alert_id: str) -> sqlite3.Row | None:
@@ -279,10 +305,19 @@ class AlertQueue:
                ORDER BY finished_at DESC LIMIT 100"""
         ).fetchall()]
         latencies.sort()
+        llm = self.conn.execute(
+            """SELECT COUNT(*) AS alerts, AVG(llm_calls) AS calls_per_alert,
+                      AVG(input_tokens + output_tokens) AS tokens_per_alert,
+                      AVG(llm_seconds) AS llm_seconds_per_alert,
+                      SUM(invalid_outputs) AS invalid_outputs
+               FROM usage"""
+        ).fetchone()
         return {
             "counts": counts,
             "oldest_waiting_s": round(now - oldest, 1) if oldest else 0.0,
             "p50_latency_s": round(latencies[len(latencies) // 2], 1) if latencies else None,
+            "llm": {k: (round(v, 1) if isinstance(v, float) else v)
+                    for k, v in dict(llm).items()},
         }
 
 

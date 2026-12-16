@@ -15,6 +15,8 @@ from typing import Callable
 
 from triagegraph.graph import open_graph, thread_config, DEFAULT_DB_PATH
 from triagegraph.realtime.queue import AlertQueue, DEFAULT_QUEUE_PATH
+from triagegraph.trace import summarize
+from triagegraph.usage import UsageTracker
 
 EventFn = Callable[..., None]
 
@@ -87,34 +89,47 @@ def outcome_from_state(values: dict) -> tuple[str, str]:
 def process_one(graph, queue: AlertQueue, row, worker: str,
                 on_event: EventFn = _noop,
                 breaker: CircuitBreaker | None = None) -> None:
-    """Run one claimed alert through the graph and record the result."""
+    """
+    Run one claimed alert through the graph and record the result.
+    Emits a "node" event as each graph node finishes: the live trace.
+    """
     alert_id = row["id"]
     config = thread_config(alert_id)
     on_event("started", alert_id=alert_id, worker=worker,
              event_type=row["event_type"], attempt=row["attempts"])
     t0 = time.time()
+    tracker = UsageTracker()
 
     try:
         snapshot = graph.get_state(config)
-        if snapshot.interrupts:
-            pass                                   # already waiting for a human
-        elif snapshot.next:
-            # a previous attempt died part-way: continue from the last
-            # checkpoint, so LLM calls that already succeeded are not repeated
-            graph.invoke(None, config)
-        else:
-            graph.invoke({"alert_raw": json.loads(row["raw"])}, config)
+        if not snapshot.interrupts:                # else: already waiting for a human
+            # if a previous attempt died part-way (snapshot.next is set),
+            # input None resumes from its last checkpoint, so LLM calls
+            # that already succeeded are not repeated
+            inputs = None if snapshot.next else {"alert_raw": json.loads(row["raw"])}
+            run_config = {**config, "callbacks": [tracker]}
+            for chunk in graph.stream(inputs, run_config, stream_mode="updates"):
+                for node, update in chunk.items():
+                    if node == "__interrupt__":
+                        node, summary = "human_review", "waiting for a human"
+                    else:
+                        summary = summarize(node, update)
+                    on_event("node", alert_id=alert_id, worker=worker,
+                             node=node, summary=summary)
 
         status, outcome = outcome_from_state(graph.get_state(config).values)
+        usage = tracker.as_dict()
+        queue.add_usage(alert_id, usage)
         queue.finish(alert_id, status, outcome)
         if breaker:
             breaker.success()
         on_event("finished", alert_id=alert_id, worker=worker, status=status,
-                 outcome=outcome, seconds=round(time.time() - t0, 1))
+                 outcome=outcome, seconds=round(time.time() - t0, 1), usage=usage)
 
     except Exception as e:
         error = f"{type(e).__name__}: {e}"[:2000]
         short = f"{type(e).__name__}: {str(e)[:120]}"
+        queue.add_usage(alert_id, tracker.as_dict())   # failed calls still cost
         if breaker and is_provider_outage(e):
             # not this alert's fault: give it back, pause everyone
             queue.release(alert_id, error)
