@@ -1,0 +1,43 @@
+# docker compose up            → dashboard at http://127.0.0.1:8000
+#
+# On a Mac, Ollama in Docker cannot use the GPU and is very slow. Run
+# Ollama natively instead and start only the app:
+#   OLLAMA_BASE_URL=http://host.docker.internal:11434 docker compose up app --no-deps
+services:
+  app:
+    build: .
+    ports:
+      - "127.0.0.1:8000:8000"     # this machine only; set TRIAGE_API_KEY before widening
+    env_file:
+      - path: .env
+        required: false
+    environment:
+      LLM_PROVIDER: ollama
+      OLLAMA_BASE_URL: ${OLLAMA_BASE_URL:-http://ollama:11434}
+      TRIAGE_WITH_STREAM: ${TRIAGE_WITH_STREAM:-1}
+    volumes:
+      - ./data:/app/data
+    depends_on:
+      ollama-pull:
+        condition: service_completed_successfully
+
+  ollama:
+    image: ollama/ollama
+    volumes:
+      - ollama:/root/.ollama
+    healthcheck:
+      test: ["CMD", "ollama", "list"]
+      interval: 5s
+      retries: 30
+
+  ollama-pull:                    # one-shot: download the model, then exit
+    image: ollama/ollama
+    environment:
+      OLLAMA_HOST: ollama:11434
+    entrypoint: ["ollama", "pull", "qwen3:4b"]
+    depends_on:
+      ollama:
+        condition: service_healthy
+
+volumes:
+  ollama:
