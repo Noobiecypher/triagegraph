@@ -137,6 +137,7 @@ To use Gemini instead of the local model, set `LLM_PROVIDER=gemini` and `GOOGLE_
 | GET | `/api/alerts/{id}` | queue record, triage state, node-by-node trace, LLM usage, duplicates |
 | GET | `/api/reviews` | alerts waiting for a human, most severe first |
 | POST | `/api/alerts/{id}/review` | `{"decision": "approve" \| "reject", "note", "reviewer"}`; returns 409 if already decided |
+| GET | `/api/decisions` | audit log of every human approve and reject, newest first; `?limit=&before=` |
 | GET | `/api/dead-letter` | input lines that were not valid alerts |
 
 The server listens on 127.0.0.1 by default. Set `TRIAGE_API_KEY` before exposing it. Write endpoints then need an `X-API-Key` header.
