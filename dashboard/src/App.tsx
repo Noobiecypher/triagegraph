@@ -2,8 +2,10 @@ import { useCallback, useEffect, useRef, useState } from "react";
 import { api, eventAlertId, useEvents } from "./api";
 import type { Health, LiveEvent, QueueRow, ReviewItem, Stats } from "./api";
 import { AlertDetailPanel } from "./AlertDetail";
+import { ago, clock, humanize, sentence } from "./format";
 
 type Tab = "review" | "all";
+type Row = QueueRow & Partial<ReviewItem>;
 
 export function App() {
   const [health, setHealth] = useState<Health | null>(null);
@@ -44,6 +46,12 @@ export function App() {
   const selectedRef = useRef(selected);
   selectedRef.current = selected;
 
+  // on a phone the detail sits below the list, so bring it into view
+  useEffect(() => {
+    if (selected && window.matchMedia("(max-width: 760px)").matches)
+      document.querySelector(".detail")?.scrollIntoView({ behavior: "smooth" });
+  }, [selected]);
+
   const connected = useEvents((e) => {
     if (e.type === "stats") { setStats(e.data as unknown as Stats); return; }
     if (e.type !== "node") setFeed((f) => [e, ...f].slice(0, 200));
@@ -51,124 +59,131 @@ export function App() {
     if (e.type !== "node" && e.type !== "started") scheduleRefresh();
   });
 
-  // review items are queue rows plus the verdict and proposed action
-  const list: (QueueRow & Partial<ReviewItem>)[] = tab === "review" ? reviews : alerts;
+  const list: Row[] = tab === "review" ? reviews : alerts;
 
   return (
     <div className="app">
-      <header>
+      <header className="masthead">
         <h1>TriageGraph</h1>
-        <span className={connected ? "pill ok" : "pill bad"}>
-          {connected ? "live" : "reconnecting…"}
-        </span>
-        {health && (
-          <span className={health.llm_reachable === false ? "pill bad" : "pill"}>
-            {health.llm} · {health.enrich_mode}
-            {health.llm_reachable === false && " · model offline"}
-          </span>
-        )}
-        {stats?.pipeline.llm_paused && (
-          <span className="pill bad">
-            LLM paused {stats.pipeline.llm_paused_seconds_left}s
-          </span>
-        )}
-        {stats && <StatsBar stats={stats} />}
+        <p className="system">
+          <span className={connected ? "lamp on" : "lamp off"} aria-hidden="true" />
+          {connected ? "Live" : "Reconnecting"}
+          {health && <span className="model">{health.llm}, {health.enrich_mode} mode</span>}
+          {health?.llm_reachable === false && <span className="alarm">Model offline</span>}
+          {stats?.pipeline.llm_paused && (
+            <span className="alarm">Model paused, retrying in {stats.pipeline.llm_paused_seconds_left}s</span>
+          )}
+        </p>
+        {stats && <Readout stats={stats} />}
       </header>
-      {error && <div className="error">API unreachable: {error}</div>}
+      {error && <p className="banner">Can't reach the TriageGraph server ({error}). Check that it is running.</p>}
 
-      <main>
-        <section className="list">
-          <nav>
-            <button className={tab === "review" ? "active" : ""} onClick={() => setTab("review")}>
-              Needs review ({reviews.length})
+      <main className="desk">
+        <section className="bay" aria-label="Alerts">
+          <div className="tabs" role="tablist">
+            <button role="tab" aria-selected={tab === "review"} onClick={() => setTab("review")}>
+              Waiting for you <span className="count">{reviews.length}</span>
             </button>
-            <button className={tab === "all" ? "active" : ""} onClick={() => setTab("all")}>
+            <button role="tab" aria-selected={tab === "all"} onClick={() => setTab("all")}>
               All alerts
             </button>
-          </nav>
+          </div>
           {list.length === 0 && (
-            <p className="muted">{tab === "review" ? "Nothing waiting for a human." : "No alerts yet."}</p>
+            <p className="empty">
+              {tab === "review"
+                ? "Nothing to decide. The agent puts alerts here when it needs you."
+                : "No alerts yet. Start the server with --with-stream, or POST one to /api/alerts."}
+            </p>
           )}
-          <ul>
+          <ul className="strips">
             {list.map((a) => (
-              <li key={a.id} className={a.id === selected ? "selected" : ""}
-                  onClick={() => setSelected(a.id)}>
-                <div className="row">
-                  {a.severity
-                    ? <span className={`sev ${a.severity}`}>{a.severity}</span>
-                    : <span className={`status ${a.status}`}>{a.status.replace("_", " ")}</span>}
-                  <strong>{a.event_type}</strong>
-                  <span className="mono">{a.source_ip}</span>
-                  {a.duplicate_count > 0 && <span className="pill">+{a.duplicate_count} dup</span>}
-                </div>
-                <div className="muted clip">
-                  {a.proposed_action
-                    ? `proposes ${a.proposed_action.action} on ${a.proposed_action.target}`
-                    : a.outcome ?? a.message}
-                </div>
+              <li key={a.id}>
+                <button className="strip" data-tone={a.severity ?? a.status}
+                        aria-current={a.id === selected} onClick={() => setSelected(a.id)}>
+                  <span className="strip-head">
+                    <span className="strip-type">{sentence(a.event_type)}</span>
+                    <span className="strip-ip">{a.source_ip}</span>
+                  </span>
+                  <span className="strip-line">
+                    {a.proposed_action
+                      ? `Wants to ${humanize(a.proposed_action.action)} ${a.proposed_action.target}`
+                      : a.duplicate_of ? "Repeat of an earlier alert"
+                      : a.outcome?.replace(/^rule: /, "") ?? a.message}
+                  </span>
+                  <span className="strip-meta">
+                    <span>{a.severity ? `${a.severity} severity` : humanize(a.status)}</span>
+                    {a.duplicate_count > 0 && <span>{a.duplicate_count} repeats folded in</span>}
+                    <span className="age">{ago(a.received_at)}</span>
+                  </span>
+                </button>
               </li>
             ))}
           </ul>
         </section>
 
-        <section className="detail">
+        <section className="detail" aria-label="Selected alert">
           {selected
             ? <AlertDetailPanel id={selected} version={detailVersion}
                                 authRequired={!!health?.auth_required} onReviewed={refresh} />
-            : <p className="muted">Select an alert to see its trace.</p>}
+            : <p className="empty">Pick an alert to see the route the agent took and why.</p>}
         </section>
 
-        <section className="feed">
-          <h2>Live events</h2>
-          <ul>
-            {feed.map((e) => (
-              <li key={e.id} onClick={() => { const id = eventAlertId(e); if (id) setSelected(id); }}>
-                <span className={`kind ${e.type}`}>{e.type}</span> {describe(e)}
-              </li>
-            ))}
-          </ul>
+        <section className="log" aria-label="Activity">
+          <h2>Activity</h2>
+          {feed.length === 0 && <p className="empty">Events appear here as alerts arrive.</p>}
+          <ol>
+            {feed.map((e) => {
+              const id = eventAlertId(e);
+              return (
+                <li key={e.id} data-kind={e.type}>
+                  <time>{clock(e.at)}</time>
+                  {id
+                    ? <button onClick={() => setSelected(id)}>{describe(e)}</button>
+                    : <span>{describe(e)}</span>}
+                </li>
+              );
+            })}
+          </ol>
         </section>
       </main>
     </div>
   );
 }
 
-function StatsBar({ stats }: { stats: Stats }) {
+function Readout({ stats }: { stats: Stats }) {
   const c = stats.counts;
   const items: [string, number | string][] = [
-    ["queued", c.queued ?? 0],
-    ["triaging", c.processing ?? 0],
-    ["review", c.awaiting_review ?? 0],
-    ["auto-closed", c.auto_closed ?? 0],
-    ["rule-closed", c.rule_closed ?? 0],
-    ["duplicates", c.duplicate ?? 0],
+    ["in the queue", (c.queued ?? 0) + (c.processing ?? 0)],
+    ["closed by the agent", c.auto_closed ?? 0],
+    ["closed by rules", c.rule_closed ?? 0],
+    ["repeats folded", c.duplicate ?? 0],
     ["failed", c.failed ?? 0],
-    ["p50", stats.p50_latency_s === null ? "n/a" : `${stats.p50_latency_s}s`],
-    ["oldest waiting", `${stats.oldest_waiting_s}s`],
+    ["median triage", stats.p50_latency_s === null ? "–" : `${Math.round(stats.p50_latency_s)}s`],
   ];
   return (
-    <div className="stats">
+    <dl className="readout">
       {items.map(([label, value]) => (
-        <span key={label}><b>{value}</b> {label}</span>
+        <div key={label}><dt>{label}</dt><dd>{value}</dd></div>
       ))}
-    </div>
+    </dl>
   );
 }
 
 function describe(e: LiveEvent): string {
   const d = e.data;
-  const who = d.alert ? `${d.alert.event_type} from ${d.alert.source_ip}` : "";
+  const who = d.alert ? `${humanize(d.alert.event_type)} from ${d.alert.source_ip}` : "";
   switch (e.type) {
-    case "queued": return `${who} (P${d.priority})`;
-    case "rule_closed": return `${who}: ${d.reason}`;
-    case "duplicate": return `${who}, folded into ${String(d.parent).slice(0, 8)}`;
-    case "started": return `${d.worker} triaging ${d.event_type}`;
-    case "finished": return `${d.outcome} (${d.seconds}s, ${d.usage?.llm_calls ?? 0} LLM calls)`;
-    case "reviewed": return `${d.reviewer || "someone"} ${d.decision}d → ${d.status}`;
-    case "error": return `${d.error} → ${d.next}`;
-    case "llm_paused": return `${d.error}; pausing ${d.seconds}s`;
-    case "invalid": return d.line;
-    case "resync": return "missed events while disconnected; refreshed";
-    default: return JSON.stringify(d);
+    case "queued": return `Queued ${who}, priority ${d.priority}`;
+    case "rule_closed": return `Closed ${who}, ${d.reason}`;
+    case "duplicate": return `Folded a repeat of ${who}`;
+    case "started": return `${d.worker} started on ${humanize(d.event_type)}`;
+    case "finished": return `Finished: ${d.outcome} in ${d.seconds}s`;
+    case "reviewed": return `${d.reviewer || "Someone"} ${d.decision === "approve" ? "approved" : "rejected"} an action`;
+    case "error": return `Error: ${d.error}. Next: ${d.next}`;
+    case "llm_paused": return `Model unavailable, pausing ${d.seconds}s`;
+    case "invalid": return "Ignored a malformed line";
+    case "recovered": return "Recovered unfinished alerts after a restart";
+    case "resync": return "Reconnected and caught up";
+    default: return humanize(e.type);
   }
 }

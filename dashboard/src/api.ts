@@ -91,7 +91,8 @@ export type Health = {
   auth_required: boolean;
 };
 
-export type LiveEvent = { id: number; type: string; data: Record<string, any> };
+// `at` is when the browser received the event.
+export type LiveEvent = { id: number; type: string; at: number; data: Record<string, any> };
 
 async function request<T>(path: string, init?: RequestInit): Promise<T> {
   const res = await fetch(path, init);
@@ -134,7 +135,7 @@ export function useEvents(onEvent: (e: LiveEvent) => void): boolean {
     source.onopen = () => setConnected(true);
     source.onerror = () => setConnected(false);
     const listener = (msg: MessageEvent) =>
-      handler.current({ id: Number(msg.lastEventId), type: msg.type,
+      handler.current({ id: Number(msg.lastEventId), type: msg.type, at: Date.now(),
                         data: JSON.parse(msg.data) });
     EVENT_TYPES.forEach((t) => source.addEventListener(t, listener));
     return () => source.close();
