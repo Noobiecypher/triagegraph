@@ -6,15 +6,29 @@ import { ago, clock, humanize, sentence } from "./format";
 
 type Tab = "review" | "all" | "decisions";
 type Row = QueueRow & Partial<ReviewItem>;
+const TABS: Tab[] = ["review", "all", "decisions"];
+
+// The open tab and alert live in the address (#decisions/<alert id>),
+// so a reload or a shared link comes back to the same view.
+function readHash(): [Tab, string | null] {
+  const [tab, id] = decodeURIComponent(window.location.hash.slice(1)).split("/");
+  return [TABS.includes(tab as Tab) ? (tab as Tab) : "review", id || null];
+}
+
+/** Newest first, each event once: saved history and live events overlap. */
+function mergeFeed(a: LiveEvent[], b: LiveEvent[]): LiveEvent[] {
+  const byId = new Map([...a, ...b].map((e) => [e.id, e]));
+  return [...byId.values()].sort((x, y) => y.id - x.id).slice(0, 200);
+}
 
 export function App() {
   const [health, setHealth] = useState<Health | null>(null);
   const [stats, setStats] = useState<Stats | null>(null);
-  const [tab, setTab] = useState<Tab>("review");
+  const [tab, setTab] = useState<Tab>(() => readHash()[0]);
   const [reviews, setReviews] = useState<ReviewItem[]>([]);
   const [alerts, setAlerts] = useState<QueueRow[]>([]);
   const [decisions, setDecisions] = useState<Decision[]>([]);
-  const [selected, setSelected] = useState<string | null>(null);
+  const [selected, setSelected] = useState<string | null>(() => readHash()[1]);
   const [feed, setFeed] = useState<LiveEvent[]>([]);
   const [detailVersion, setDetailVersion] = useState(0);
   const [error, setError] = useState<string | null>(null);
@@ -28,6 +42,17 @@ export function App() {
   }, []);
 
   useEffect(refresh, [refresh]);
+
+  // the feed starts from the server's saved history, then grows live
+  const loadActivity = useCallback(() => {
+    api.activity().then((saved) => setFeed((live) => mergeFeed(live, saved))).catch(() => {});
+  }, []);
+  useEffect(loadActivity, [loadActivity]);
+
+  useEffect(() => {
+    const hash = `#${tab}${selected ? `/${encodeURIComponent(selected)}` : ""}`;
+    if (window.location.hash !== hash) window.history.replaceState(null, "", hash);
+  }, [tab, selected]);
 
   // health pings the model server, so poll it gently rather than on every event
   useEffect(() => {
@@ -55,7 +80,9 @@ export function App() {
 
   const connected = useEvents((e) => {
     if (e.type === "stats") { setStats(e.data as unknown as Stats); return; }
-    if (e.type !== "node") setFeed((f) => [e, ...f].slice(0, 200));
+    // missed events while disconnected: reload the saved feed and the lists
+    if (e.type === "resync") { loadActivity(); scheduleRefresh(); return; }
+    if (e.type !== "node") setFeed((f) => mergeFeed([e], f));
     if (eventAlertId(e) === selectedRef.current) setDetailVersion((v) => v + 1);
     if (e.type !== "node" && e.type !== "started") scheduleRefresh();
   });
@@ -222,7 +249,6 @@ function describe(e: LiveEvent): string {
     case "llm_paused": return `Model unavailable, pausing ${d.seconds}s`;
     case "invalid": return "Ignored a malformed line";
     case "recovered": return "Recovered unfinished alerts after a restart";
-    case "resync": return "Reconnected and caught up";
     default: return humanize(e.type);
   }
 }

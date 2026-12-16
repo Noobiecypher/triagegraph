@@ -106,7 +106,7 @@ export type Health = {
   auth_required: boolean;
 };
 
-// `at` is when the browser received the event.
+// `at` is when the server published the event, in epoch milliseconds.
 export type LiveEvent = { id: number; type: string; at: number; data: Record<string, any> };
 
 async function request<T>(path: string, init?: RequestInit): Promise<T> {
@@ -125,6 +125,10 @@ export const api = {
   alerts: (status?: string) =>
     request<{ items: QueueRow[] }>(`/api/alerts?limit=100${status ? `&status=${status}` : ""}`),
   reviews: () => request<{ items: ReviewItem[] }>("/api/reviews"),
+  activity: () =>
+    request<{ items: { id: number; ts: number; type: string; data: Record<string, any> }[] }>(
+      "/api/activity?limit=200",
+    ).then((r) => r.items.map((e): LiveEvent => ({ id: e.id, type: e.type, at: e.ts * 1000, data: e.data }))),
   decisions: () => request<{ items: Decision[] }>("/api/decisions?limit=200"),
   alert: (id: string) => request<AlertDetail>(`/api/alerts/${encodeURIComponent(id)}`),
   review: (id: string, decision: "approve" | "reject", note: string,
@@ -150,9 +154,11 @@ export function useEvents(onEvent: (e: LiveEvent) => void): boolean {
     const source = new EventSource("/api/events");
     source.onopen = () => setConnected(true);
     source.onerror = () => setConnected(false);
-    const listener = (msg: MessageEvent) =>
-      handler.current({ id: Number(msg.lastEventId), type: msg.type, at: Date.now(),
-                        data: JSON.parse(msg.data) });
+    const listener = (msg: MessageEvent) => {
+      const data = JSON.parse(msg.data);
+      handler.current({ id: Number(msg.lastEventId), type: msg.type,
+                        at: data.ts ? data.ts * 1000 : Date.now(), data });
+    };
     EVENT_TYPES.forEach((t) => source.addEventListener(t, listener));
     return () => source.close();
   }, []);

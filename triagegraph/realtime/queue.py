@@ -28,6 +28,8 @@ BACKOFF_BASE_SECONDS = 20   # retry after 20s, then 40s, ...
 # an alert still in one of these states can absorb duplicates
 ACTIVE_STATUSES = ("queued", "processing", "awaiting_review")
 
+ACTIVITY_KEEP = 2000        # newest activity events kept; older ones are pruned
+
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS alerts (
     id              TEXT PRIMARY KEY,
@@ -82,6 +84,13 @@ CREATE TABLE IF NOT EXISTS decisions (      -- every human approve/reject; appen
     execution_result TEXT
 );
 CREATE INDEX IF NOT EXISTS idx_decided ON decisions (decided_at);
+
+CREATE TABLE IF NOT EXISTS activity (      -- the live event feed, kept across restarts
+    id   INTEGER PRIMARY KEY,           -- the event id browsers see
+    ts   REAL NOT NULL,
+    type TEXT NOT NULL,
+    data TEXT NOT NULL                  -- JSON
+);
 
 CREATE TABLE IF NOT EXISTS ingest_offsets (  -- how far into each file we've read
     path   TEXT PRIMARY KEY,
@@ -276,6 +285,15 @@ class AlertQueue:
             )
         return row
 
+    def add_activity(self, event: dict, keep: int = ACTIVITY_KEEP) -> None:
+        """Save one live event ({id, ts, type, data}) and prune the oldest."""
+        with self.conn:
+            self.conn.execute("INSERT OR REPLACE INTO activity VALUES (?,?,?,?)",
+                              (event["id"], event["ts"], event["type"],
+                               json.dumps(event["data"])))
+            self.conn.execute("DELETE FROM activity WHERE id <= ? - ?",
+                              (event["id"], keep))
+
     # ── reading ──────────────────────────────────────────────────
 
     def get(self, alert_id: str) -> sqlite3.Row | None:
@@ -318,6 +336,17 @@ class AlertQueue:
             "SELECT * FROM decisions WHERE decided_at < ? ORDER BY decided_at DESC LIMIT ?",
             (before if before is not None else float("inf"), limit),
         ).fetchall()
+
+    def activity(self, limit: int = 200, before: int | None = None) -> list[dict]:
+        """Newest first; page with `before` = id of the last event seen."""
+        rows = self.conn.execute(
+            "SELECT * FROM activity WHERE id < ? ORDER BY id DESC LIMIT ?",
+            (before if before is not None else 2**62, limit),
+        ).fetchall()
+        return [{**dict(r), "data": json.loads(r["data"])} for r in rows]
+
+    def last_activity_id(self) -> int:
+        return self.conn.execute("SELECT COALESCE(MAX(id), 0) FROM activity").fetchone()[0]
 
     def dead_letters(self, limit: int = 50) -> list[sqlite3.Row]:
         return self.conn.execute(

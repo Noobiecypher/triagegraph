@@ -140,6 +140,31 @@ def test_triage_then_approve_resolves(live_client):
     assert d["execution_result"].startswith("[SIMULATED]")
 
 
+def test_activity_is_saved_without_step_noise(live_client):
+    a = alert()
+    live_client.post("/api/alerts", json=a)
+    wait_for_status(live_client, a["id"], {"awaiting_review"})
+    live_client.post(f"/api/alerts/{a['id']}/review", json={"decision": "reject"})
+
+    items = live_client.get("/api/activity").json()["items"]
+    kinds = [i["type"] for i in reversed(items)]          # oldest first
+    assert kinds == ["queued", "started", "finished", "reviewed"]
+    assert [i["id"] for i in items] == sorted((i["id"] for i in items), reverse=True)
+    assert items[0]["data"]["alert_id"] == a["id"]
+    assert items[0]["data"]["proposed_action"]["action"] == "block_ip"
+
+
+def test_activity_survives_a_restart(tmp_path, fake_llm):
+    with TestClient(create_app(settings(tmp_path))) as c:
+        c.post("/api/alerts", json=alert())
+        [before] = c.get("/api/activity").json()["items"]
+    with TestClient(create_app(settings(tmp_path))) as c:
+        c.post("/api/alerts", json=alert())
+        items = c.get("/api/activity").json()["items"]
+    assert items[1] == before                        # still there after the restart
+    assert items[0]["id"] > before["id"]             # new ids carry on, never reused
+
+
 def test_reject_does_nothing(live_client):
     a = alert()
     live_client.post("/api/alerts", json=a)

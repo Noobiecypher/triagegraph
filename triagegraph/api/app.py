@@ -15,6 +15,8 @@ is pushed to connected browsers over Server-Sent Events.
     GET  /api/alerts/{id}            queue record, triage state, node trace, LLM usage
     GET  /api/reviews                alerts paused for a human, most severe first
     POST /api/alerts/{id}/review     approve or reject
+    GET  /api/activity               past live events, newest first (survives restarts)
+    GET  /api/decisions              audit log of human decisions
     GET  /api/dead-letter            lines that were not valid alerts
 
 The built dashboard is served at / when dashboard/dist exists.
@@ -49,6 +51,8 @@ from triagegraph.trace import build_trace
 
 DASHBOARD_DIST = Path(__file__).resolve().parents[2] / "dashboard" / "dist"
 SEVERITY_RANK = {"critical": 0, "high": 1, "medium": 2, "low": 3}
+# per-step progress and periodic stats are live-only; the rest is saved
+UNSAVED_EVENTS = {"node", "stats", "stats_error"}
 KEEPALIVE_SECONDS = 15      # an SSE comment this often keeps proxies from closing idle streams
 
 
@@ -110,7 +114,6 @@ def _triage_view(values: dict) -> dict:
 
 def create_app(settings: Settings | None = None) -> FastAPI:
     settings = settings or Settings.from_env()
-    bus = EventBus()
 
     @contextmanager
     def open_queue():
@@ -120,6 +123,9 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             yield queue
         finally:
             queue.close()
+
+    with open_queue() as queue:
+        bus = EventBus(first_id=queue.last_activity_id() + 1)
 
     def read_stats() -> dict:
         with open_queue() as queue:
@@ -138,7 +144,13 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                     bus.publish("stats_error", error=str(e))
 
     def on_event(kind: str, **data) -> None:
-        bus.publish(kind, **data)
+        event = bus.publish(kind, **data)
+        if kind not in UNSAVED_EVENTS:
+            try:
+                with open_queue() as queue:
+                    queue.add_activity(event)
+            except Exception as e:     # the feed is a convenience: never break the pipeline
+                print(f"could not save activity event: {e}")
         if settings.log_events:
             from triagegraph.realtime.live import print_event
             print_event(kind, **data)
@@ -351,6 +363,15 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         return {"id": alert_id, "status": values.get("status"),
                 "execution_result": values.get("execution_result"),
                 "triage": _triage_view(values)}
+
+    @app.get("/api/activity")
+    def activity(limit: int = Query(200, ge=1, le=2000),
+                 before: int | None = Query(None, description="id of the last event seen")):
+        """Saved live events, newest first, so a reloaded page keeps its feed."""
+        with open_queue() as queue:
+            items = queue.activity(limit, before)
+        return {"items": items,
+                "next_before": items[-1]["id"] if len(items) == limit else None}
 
     @app.get("/api/decisions")
     def decisions(

@@ -28,9 +28,9 @@ CLIENT_BUFFER = 1000     # events queued per client before it is cut off
 
 
 class EventBus:
-    def __init__(self, history: int = HISTORY):
+    def __init__(self, history: int = HISTORY, first_id: int = 1):
         self._lock = threading.Lock()
-        self._next_id = 1
+        self._next_id = first_id   # carry on after ids saved by an earlier run
         self._history: deque[dict] = deque(maxlen=history)
         self._subscribers: dict[asyncio.Queue, asyncio.AbstractEventLoop] = {}
 
