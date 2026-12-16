@@ -87,19 +87,36 @@ The live test of this worked as intended: `qwen3:4b` *was* fooled by an injected
 
 ## Run it
 
-**Docker** (dashboard at http://127.0.0.1:8000):
+### With Docker on a Mac
+
+Ollama runs natively, because inside Docker it has no GPU access and is very slow. Only the app runs in a container. One-time setup:
 
 ```bash
-docker compose up
+brew install colima docker docker-compose ollama
+mkdir -p ~/.docker && echo '{ "cliPluginsExtraDirs": ["/opt/homebrew/lib/docker/cli-plugins"] }' > ~/.docker/config.json
+brew services start ollama && ollama pull qwen3:4b      # about 2.5 GB, once
 ```
 
-This starts Ollama, pulls `qwen3:4b`, and runs the API, pipeline, simulated alert stream, and dashboard in one container. On a Mac, Ollama inside Docker has no GPU access. Run Ollama natively instead, and start only the app:
+**Start** (dashboard at http://127.0.0.1:8000):
 
 ```bash
-OLLAMA_BASE_URL=http://host.docker.internal:11434 docker compose up app --no-deps
+brew services start ollama
+colima start --cpu 2 --memory 2
+OLLAMA_BASE_URL=http://host.docker.internal:11434 docker compose up -d --build app --no-deps
+docker compose logs -f app       # optional: watch alerts being triaged (Ctrl+C stops watching, not the app)
 ```
 
-**Locally:**
+**Stop:**
+
+```bash
+docker compose down              # stop the app (alerts, decisions and activity stay in ./data)
+colima stop                      # stop the Docker VM, frees about 2 GB
+brew services stop ollama        # stop the model server, frees about 3 GB
+```
+
+On Linux with no native Ollama, `docker compose up -d` runs everything: Ollama, a one-time `qwen3:4b` download, and the app. Stop it with `docker compose down`.
+
+### Without Docker
 
 ```bash
 python3.12 -m venv .venv && source .venv/bin/activate
@@ -111,6 +128,8 @@ python -m triagegraph.attack_index build   # optional, one-time: ATT&CK search i
 cd dashboard && npm install && npm run build && cd ..
 python -m triagegraph.api --with-stream    # dashboard at http://127.0.0.1:8000
 ```
+
+Stop the server with `Ctrl+C`, then `brew services stop ollama` to free the model's memory.
 
 For dashboard development, run `npm run dev` in `dashboard/` (http://localhost:5173). It proxies `/api` to the server.
 

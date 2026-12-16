@@ -11,3 +11,6 @@ data/attack_index/
 data/live/
 *.db-wal
 *.db-shm
+
+# local tooling, not part of the project
+frontend-design-*.zip
