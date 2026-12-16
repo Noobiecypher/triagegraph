@@ -2,6 +2,9 @@ from triagegraph.graph_state import TriageState
 from triagegraph.models import Alert
 from triagegraph.classifier import classify_alert
 from triagegraph.enricher import enrich_and_classify
+from triagegraph.attack_index import search_attack
+from triagegraph.responder import propose_response
+from langgraph.types import interrupt
 
 # Low-severity alerts are only auto-closed when the classifier is at least
 # this confident. Anything less certain goes to a human instead.
@@ -28,6 +31,26 @@ def normalize_node(state: TriageState) -> dict:
         "message":    alert.message,
         "status":     "open",
     }
+
+# ── node 1b: retrieve (RAG) ──────────────────────────────────────
+
+RETRIEVE_K = 3
+
+
+def retrieve_node(state: TriageState) -> dict:
+    """
+    Semantic search over MITRE ATT&CK for techniques that match this alert.
+    The results are leads for the enricher, not answers: they are ranked by
+    how similar the text SOUNDS, which is not always what is happening.
+    If the index has not been built, triage carries on without it.
+    """
+    query = f"{state['event_type'].replace('_', ' ')}: {state['message']}"
+    try:
+        candidates = search_attack(query, k=RETRIEVE_K)
+    except Exception:
+        candidates = []
+    return {"attack_candidates": candidates}
+
 
 # ── node 2: classify ─────────────────────────────────────────────
 
@@ -86,7 +109,9 @@ def enrich_node(state: TriageState) -> dict:
         "reasoning":  state.get("classification_reasoning"),
     }
 
-    classification, tool_log = enrich_and_classify(alert, preliminary)
+    classification, tool_log = enrich_and_classify(
+        alert, preliminary, state.get("attack_candidates")
+    )
 
     return {
         "severity":                 classification.severity,
@@ -129,6 +154,77 @@ def auto_close_node(state: TriageState) -> dict:
     }
 
 
+# ── node 6: propose action ───────────────────────────────────────
+
+def propose_action_node(state: TriageState) -> dict:
+    """
+    For alerts that need a human: ask the LLM to propose ONE response
+    action. Nothing is executed here; the next node pauses for approval.
+    """
+    proposal = propose_response(state)
+    return {
+        "proposed_action": proposal.model_dump(),
+        "action":          proposal.action,
+        "status":          "awaiting_review",
+    }
+
+
+# ── node 7: human review (the interrupt) ─────────────────────────
+
+def human_review_node(state: TriageState) -> dict:
+    """
+    Pause the graph and wait for a human decision.
+
+    interrupt() saves the whole state to the checkpointer and stops. The
+    payload is what the reviewer sees. When someone resumes the graph with
+    Command(resume={"decision": "approve" | "reject", "note": "..."}),
+    this node runs again from the top and interrupt() returns that value.
+
+    Anything other than an explicit "approve" counts as a rejection:
+    when in doubt, do nothing.
+    """
+    decision = interrupt({
+        "alert_id":        state.get("alert_id"),
+        "severity":        state.get("severity"),
+        "category":        state.get("category"),
+        "confidence":      state.get("confidence"),
+        "reasoning":       state.get("classification_reasoning"),
+        "proposed_action": state.get("proposed_action"),
+    })
+
+    if not isinstance(decision, dict):
+        decision = {"decision": decision}
+    approved = decision.get("decision") == "approve"
+
+    return {
+        "approved":      approved,
+        "reviewer_note": str(decision.get("note", "")),
+        "status":        "awaiting_review" if approved else "rejected",
+    }
+
+
+# ── node 8: execute action ───────────────────────────────────────
+
+def execute_action_node(state: TriageState) -> dict:
+    """
+    Carry out the approved action. SIMULATED: this project has no real
+    firewall or identity provider, so it only records what it would do.
+    Swap this body for real API calls in a real deployment.
+    """
+    proposal = state.get("proposed_action") or {}
+    return {
+        "status": "resolved",
+        "execution_result": (
+            f"[SIMULATED] {proposal.get('action')} on {proposal.get('target')}"
+        ),
+    }
+
+
+def route_after_review(state: TriageState) -> str:
+    """Only an explicit approval reaches execute_action."""
+    return "execute_action" if state.get("approved") is True else "end"
+
+
 # ── routing function (used by conditional edge in graph.py) ──────
 
 def route_by_severity(state: TriageState) -> str:
@@ -143,4 +239,4 @@ def route_by_severity(state: TriageState) -> str:
 
     if severity == "low" and confidence >= AUTO_CLOSE_MIN_CONFIDENCE:
         return "auto_close"
-    return "propose_action"     # placeholder, built on Day 6
+    return "propose_action"

@@ -27,3 +27,22 @@ class Classification(BaseModel):
     category: str
     confidence: float = Field(ge=0.0, le=1.0)   # must be between 0 and 1
     reasoning: str
+
+# The only response actions the system knows how to carry out.
+# A closed list means the model cannot invent a dangerous new action.
+ActionType = Literal[
+    "block_ip",          # target: an IP address
+    "disable_account",   # target: a username
+    "reset_password",    # target: a username
+    "isolate_host",      # target: an IP address of an internal host
+    "escalate",          # target: who to hand it to, e.g. "soc_tier2"
+    "monitor",           # target: what to keep watching
+]
+
+
+class ProposedAction(BaseModel):
+    """A response the agent proposes. Nothing runs until a human approves it."""
+
+    action: ActionType
+    target: str = Field(min_length=1)
+    rationale: str

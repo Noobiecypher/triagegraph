@@ -1,6 +1,7 @@
 from triagegraph.graph_nodes import (
     AUTO_CLOSE_MIN_CONFIDENCE,
     route_by_severity,
+    route_after_review,
 )
 
 
@@ -28,3 +29,15 @@ def test_high_severity_goes_to_human_even_when_confident():
 def test_missing_fields_fail_toward_review():
     assert route_by_severity({}) == "propose_action"
     assert route_by_severity({"severity": "low"}) == "propose_action"
+
+
+# ── route_after_review: only an explicit approval executes ───────
+
+def test_approved_executes():
+    assert route_after_review({"approved": True}) == "execute_action"
+
+
+def test_rejected_or_missing_does_not_execute():
+    assert route_after_review({"approved": False}) == "end"
+    assert route_after_review({}) == "end"
+    assert route_after_review({"approved": "yes"}) == "end"   # truthy is not enough

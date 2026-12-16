@@ -19,6 +19,9 @@ class TriageState(TypedDict, total = False):
     username: str
     message: str
 
+    # filled by retrieve_node (RAG over MITRE ATT&CK)
+    attack_candidates: list
+
     # filled by classify_node
     severity: str
     category: str
@@ -32,12 +35,15 @@ class TriageState(TypedDict, total = False):
     tool_call_log: list
 
     # filled by router / auto_close / propose nodes
-    action: str
-    status: str         # "open" | "auto_closed" | "resolved"
-    close_reason: str   # only for auto-closed alerts
+    action: str              # the proposed action name, or "none"
+    proposed_action: dict    # ProposedAction as a dict: action, target, rationale
+    status: str              # "open" | "auto_closed" | "awaiting_review"
+                             # | "resolved" | "rejected"
+    close_reason: str        # only for auto-closed alerts
 
-    # filled by report_node (Day 8)
-    report: str
-
-    # filled by human approval (Day 8)
+    # filled by human_review_node (the interrupt)
     approved: bool
+    reviewer_note: str
+
+    # filled by execute_action_node
+    execution_result: str

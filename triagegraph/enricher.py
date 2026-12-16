@@ -20,6 +20,10 @@ For every alert you receive, you MUST use the available tools to:
 2. Search for similar past incidents
 3. Map the event type to MITRE ATT&CK
 
+You may also be given candidate ATT&CK techniques found by semantic search
+over the ATT&CK knowledge base. Treat them as leads, not facts: semantic
+search returns techniques that SOUND similar, which are not always correct.
+
 After gathering this information, provide a final Classification with:
 - severity: low / medium / high / critical
 - category: the event type label
@@ -46,6 +50,7 @@ def _trusted_args(alert: Alert) -> dict[str, dict]:
 def enrich_and_classify(
     alert: Alert,
     preliminary: dict | None = None,
+    attack_candidates: list[dict] | None = None,
 ) -> tuple[Classification, list[dict]]:
     """
     Run the tool-calling loop for one alert.
@@ -54,6 +59,9 @@ def enrich_and_classify(
     preliminary (optional): the first-pass verdict, as a dict with keys
     severity, category, confidence, reasoning. It is shown to the model
     as a hint that was made WITHOUT tool evidence.
+
+    attack_candidates (optional): ATT&CK techniques retrieved by the RAG
+    node, shown to the model as leads it may confirm or reject.
     """
     llm = get_llm()
     llm_with_tools = llm.bind_tools(ALL_TOOLS)
@@ -73,6 +81,20 @@ def enrich_and_classify(
     - Reasoning: {preliminary.get('reasoning')}
     """
 
+    # optional leads from the ATT&CK retrieval (RAG) node
+    candidates_text = ""
+    if attack_candidates:
+        lines = "\n".join(
+            f"    - {c['technique_id']} {c['technique_name']} "
+            f"[{c['tactic']}] (distance {c['distance']})"
+            for c in attack_candidates
+        )
+        candidates_text = f"""
+    Candidate ATT&CK techniques from semantic search (lower distance = closer
+    match; may be imprecise):
+{lines}
+    """
+
     # build the initial message
     human_message = HumanMessage(content=f"""
     Alert to enrich and classify:
@@ -84,6 +106,7 @@ def enrich_and_classify(
     - Message: {alert.message}
     - Details: {str(alert.details)}
     {preliminary_text}
+    {candidates_text}
     """)
 
     messages = [SystemMessage(content=SYSTEM_PROMPT), human_message]

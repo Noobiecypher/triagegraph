@@ -3,6 +3,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from langchain_core.tools import tool
 from triagegraph.models import Alert
+from triagegraph.attack_index import search_attack
 
 
 # ---- data paths -----------------------------------------------------------
@@ -138,16 +139,34 @@ def map_to_mitre(event_type: str) -> dict:
     Returns the technique ID, name, tactic, and reference URL.
     Always call this to ground the classification in industry terminology.
     """
+    # known event types: exact, hand-checked mapping
+    if event_type in MITRE_MAP:
+        return {**MITRE_MAP[event_type], "match": "exact"}
 
-    return MITRE_MAP.get(
-        event_type,
-        {
-            "technique_id": None,
-            "technique_name": "Unknown technique",
-            "tactic": "Unknown",
-            "url": None,
-        },
-    )
+    # unknown event types: fall back to semantic search over the full
+    # ATT&CK knowledge base, and say so, so nobody mistakes a guess for a fact
+    try:
+        hits = search_attack(event_type.replace("_", " "), k=1)
+    except Exception:
+        hits = []
+    if hits:
+        top = hits[0]
+        return {
+            "technique_id":   top["technique_id"],
+            "technique_name": top["technique_name"],
+            "tactic":         top["tactic"],
+            "url":            top["url"],
+            "match":          "semantic",
+            "distance":       top["distance"],
+        }
+
+    return {
+        "technique_id": None,
+        "technique_name": "Unknown technique",
+        "tactic": "Unknown",
+        "url": None,
+        "match": "none",
+    }
 
 # export all tools as a list for easy import elsewhere
 ALL_TOOLS = [lookup_ip_reputation, search_past_incidents, map_to_mitre]
