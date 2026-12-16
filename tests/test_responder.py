@@ -73,3 +73,24 @@ def test_blocking_an_internal_host_becomes_escalation():
 def test_isolating_an_internal_host_is_allowed():
     p = ProposedAction(action="isolate_host", target="10.0.0.42", rationale="beacon")
     assert enforce_target(p, STATE) == p
+
+
+def test_blocking_a_documentation_range_attacker_is_allowed():
+    # 203.0.113.0/24 is a documentation range, which ipaddress.is_private
+    # calls "private"; our threat feed uses it for EXTERNAL attackers
+    state = {**STATE, "source_ip": "203.0.113.9"}
+    p = ProposedAction(action="block_ip", target="203.0.113.9", rationale="brute force")
+    assert enforce_target(p, state) == p
+
+
+def test_stray_whitespace_in_target_is_forgiven():
+    # seen live from qwen3:4b: '203.0. 113.9'
+    state = {**STATE, "source_ip": "203.0.113.9"}
+    p = ProposedAction(action="block_ip", target="203.0. 113.9", rationale="x")
+    result = enforce_target(p, state)
+    assert result.action == "block_ip" and result.target == "203.0.113.9"
+
+
+def test_whitespace_cleanup_cannot_create_a_new_target():
+    p = ProposedAction(action="block_ip", target="203.0. 113.10", rationale="x")
+    assert enforce_target(p, {**STATE, "source_ip": "203.0.113.9"}).action == "escalate"

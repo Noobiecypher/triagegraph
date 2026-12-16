@@ -10,7 +10,7 @@ each one. Most are noise, so:
 
 Every rule here is deliberately conservative: when unsure, queue it.
 """
-import ipaddress
+from triagegraph.netutil import is_internal_ip
 from dataclasses import dataclass
 
 # lower number = triaged sooner
@@ -40,17 +40,12 @@ def dedup_key(alert: dict) -> str:
     return f"{alert['event_type']}|{alert['source_ip']}|{alert.get('username') or '-'}"
 
 
-def _is_internal(ip: str) -> bool:
-    try:
-        return ipaddress.ip_address(ip).is_private
-    except ValueError:
-        return False
 
 
 def decide(alert: dict) -> Decision:
     """Close by rule, or queue with a priority."""
     event = alert["event_type"]
-    internal = _is_internal(alert["source_ip"])
+    internal = is_internal_ip(alert["source_ip"])
     user = (alert.get("username") or "").lower()
 
     if event == "normal_activity" and internal:

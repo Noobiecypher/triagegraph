@@ -5,7 +5,7 @@ The LLM picks an action from a closed list (see ActionType in models.py).
 Then plain Python checks the target: the model may only act on things that
 actually appear in the alert. Anything else becomes an escalation.
 """
-import ipaddress
+from triagegraph.netutil import is_internal_ip
 
 from langchain_core.prompts import ChatPromptTemplate
 from triagegraph.llm import get_llm
@@ -69,11 +69,6 @@ def allowed_targets(state: dict) -> set[str]:
     return {str(e) for e in entities if e and e != "unknown"}
 
 
-def _is_internal_ip(value: str) -> bool:
-    try:
-        return ipaddress.ip_address(value).is_private
-    except ValueError:
-        return False
 
 
 def _escalate(proposal: ProposedAction, why: str) -> ProposedAction:
@@ -94,11 +89,17 @@ def enforce_target(proposal: ProposedAction, state: dict) -> ProposedAction:
     2. block_ip is for EXTERNAL addresses: firewall-blocking one of our
        own hosts cuts off a colleague, so internal IPs get a human instead
     Anything that fails becomes an escalation.
+
+    One leniency: whitespace is ignored (a small model once wrote
+    '203.0. 113.9'). The cleaned target must still match the alert exactly.
     """
     ok = allowed_targets(state) | SAFE_TARGETS.get(proposal.action, set())
+    cleaned = "".join(proposal.target.split())
+    if cleaned != proposal.target and cleaned in ok:
+        proposal = proposal.model_copy(update={"target": cleaned})
     if proposal.target not in ok:
         return _escalate(proposal, "which does not appear in the alert.")
-    if proposal.action == "block_ip" and _is_internal_ip(proposal.target):
+    if proposal.action == "block_ip" and is_internal_ip(proposal.target):
         return _escalate(proposal, "which is one of our own internal hosts.")
     return proposal
 
