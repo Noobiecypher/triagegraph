@@ -1,0 +1,265 @@
+"""
+A durable work queue in SQLite.
+
+Why SQLite and not a Python list: if the process crashes, nothing queued is
+lost. Every alert has a row, and its status moves through:
+
+    queued ─claim─► processing ─► auto_closed | awaiting_review ─review─► resolved | rejected
+       ▲                │
+       └── retry ◄──────┤ (error, with backoff)
+                        └─► failed (after MAX_ATTEMPTS: needs a human)
+
+    rule_closed : closed by a pre-filter rule, never reached the LLM
+    duplicate   : folded into an earlier alert with the same key
+
+Each thread must open its own AlertQueue: sqlite3 connections are not
+meant to be shared across threads.
+"""
+import json
+import sqlite3
+import time
+from pathlib import Path
+
+DEFAULT_QUEUE_PATH = Path(__file__).parent.parent.parent / "data" / "queue.db"
+
+MAX_ATTEMPTS = 3            # then the alert is marked failed
+BACKOFF_BASE_SECONDS = 20   # retry after 20s, then 40s, ...
+
+# an alert still in one of these states can absorb duplicates
+ACTIVE_STATUSES = ("queued", "processing", "awaiting_review")
+
+SCHEMA = """
+CREATE TABLE IF NOT EXISTS alerts (
+    id              TEXT PRIMARY KEY,
+    event_type      TEXT NOT NULL,
+    source_ip       TEXT NOT NULL,
+    username        TEXT,
+    alert_ts        TEXT NOT NULL,     -- when it happened (from the alert)
+    received_at     REAL NOT NULL,     -- when we ingested it (unix time)
+    priority        INTEGER NOT NULL,  -- 0 = most urgent
+    status          TEXT NOT NULL,
+    dedup_key       TEXT NOT NULL,
+    duplicate_of    TEXT,
+    duplicate_count INTEGER NOT NULL DEFAULT 0,
+    attempts        INTEGER NOT NULL DEFAULT 0,
+    next_attempt_at REAL NOT NULL DEFAULT 0,
+    worker          TEXT,
+    started_at      REAL,
+    finished_at     REAL,
+    outcome         TEXT,              -- short human-readable result
+    error           TEXT,
+    raw             TEXT NOT NULL      -- the alert JSON exactly as received
+);
+CREATE INDEX IF NOT EXISTS idx_claim ON alerts (status, priority, received_at);
+CREATE INDEX IF NOT EXISTS idx_dedup ON alerts (dedup_key, status);
+
+CREATE TABLE IF NOT EXISTS dead_letter (   -- lines that were not valid alerts
+    received_at REAL NOT NULL,
+    line        TEXT NOT NULL,
+    error       TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS ingest_offsets (  -- how far into each file we've read
+    path   TEXT PRIMARY KEY,
+    offset INTEGER NOT NULL
+);
+"""
+
+
+class AlertQueue:
+    def __init__(self, path: Path = DEFAULT_QUEUE_PATH):
+        path.parent.mkdir(parents=True, exist_ok=True)
+        # timeout: wait up to 30s for another thread's write instead of failing
+        self.conn = sqlite3.connect(str(path), timeout=30)
+        self.conn.row_factory = sqlite3.Row
+        # WAL lets readers and one writer work at the same time
+        self.conn.execute("PRAGMA journal_mode=WAL")
+        self.conn.executescript(SCHEMA)
+
+    def close(self) -> None:
+        self.conn.close()
+
+    # ── ingest side ──────────────────────────────────────────────
+
+    def find_active_duplicate(self, dedup_key: str, since: float) -> str | None:
+        """An earlier, still-open alert with the same key, received after `since`."""
+        row = self.conn.execute(
+            f"""SELECT id FROM alerts
+                WHERE dedup_key = ? AND received_at >= ?
+                  AND status IN ({",".join("?" * len(ACTIVE_STATUSES))})
+                ORDER BY received_at LIMIT 1""",
+            (dedup_key, since, *ACTIVE_STATUSES),
+        ).fetchone()
+        return row["id"] if row else None
+
+    def add(self, alert: dict, *, priority: int, status: str, dedup_key: str,
+            duplicate_of: str | None = None, outcome: str | None = None) -> bool:
+        """
+        Insert one alert. Returns False if this id was already ingested
+        (re-reading a log line after a crash must not create a second copy).
+        """
+        now = time.time()
+        with self.conn:
+            cur = self.conn.execute(
+                """INSERT OR IGNORE INTO alerts
+                   (id, event_type, source_ip, username, alert_ts, received_at,
+                    priority, status, dedup_key, duplicate_of, outcome, raw,
+                    finished_at)
+                   VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+                (alert["id"], alert["event_type"], alert["source_ip"],
+                 alert.get("username"), alert["timestamp"], now, priority,
+                 status, dedup_key, duplicate_of, outcome, json.dumps(alert),
+                 None if status == "queued" else now),
+            )
+            inserted = cur.rowcount == 1
+            if inserted and duplicate_of:
+                self.conn.execute(
+                    "UPDATE alerts SET duplicate_count = duplicate_count + 1 WHERE id = ?",
+                    (duplicate_of,),
+                )
+        return inserted
+
+    def dead_letter(self, line: str, error: str) -> None:
+        with self.conn:
+            self.conn.execute(
+                "INSERT INTO dead_letter VALUES (?,?,?)", (time.time(), line, error)
+            )
+
+    def get_offset(self, path: str) -> int:
+        row = self.conn.execute(
+            "SELECT offset FROM ingest_offsets WHERE path = ?", (path,)
+        ).fetchone()
+        return row["offset"] if row else 0
+
+    def set_offset(self, path: str, offset: int) -> None:
+        with self.conn:
+            self.conn.execute(
+                "INSERT INTO ingest_offsets VALUES (?, ?) "
+                "ON CONFLICT(path) DO UPDATE SET offset = excluded.offset",
+                (path, offset),
+            )
+
+    # ── worker side ──────────────────────────────────────────────
+
+    def claim(self, worker: str) -> sqlite3.Row | None:
+        """
+        Atomically take the most urgent alert that is ready to run.
+        One UPDATE ... RETURNING statement, so two workers can never
+        claim the same alert.
+        """
+        now = time.time()
+        with self.conn:
+            return self.conn.execute(
+                """UPDATE alerts
+                   SET status = 'processing', worker = ?, started_at = ?,
+                       attempts = attempts + 1
+                   WHERE id = (
+                       SELECT id FROM alerts
+                       WHERE status = 'queued' AND next_attempt_at <= ?
+                       ORDER BY priority, received_at
+                       LIMIT 1)
+                   RETURNING *""",
+                (worker, now, now),
+            ).fetchone()
+
+    def finish(self, alert_id: str, status: str, outcome: str) -> None:
+        with self.conn:
+            self.conn.execute(
+                """UPDATE alerts SET status = ?, outcome = ?, error = NULL,
+                       finished_at = ? WHERE id = ?""",
+                (status, outcome, time.time(), alert_id),
+            )
+
+    def fail(self, alert_id: str, error: str) -> str:
+        """
+        Record an error. Retry with exponential backoff, or give up after
+        MAX_ATTEMPTS. Returns the new status: 'queued' or 'failed'.
+        """
+        row = self.conn.execute(
+            "SELECT attempts FROM alerts WHERE id = ?", (alert_id,)
+        ).fetchone()
+        attempts = row["attempts"]
+        now = time.time()
+        with self.conn:
+            if attempts >= MAX_ATTEMPTS:
+                self.conn.execute(
+                    """UPDATE alerts SET status = 'failed', error = ?,
+                           finished_at = ? WHERE id = ?""",
+                    (error, now, alert_id),
+                )
+                return "failed"
+            delay = BACKOFF_BASE_SECONDS * 2 ** (attempts - 1)
+            self.conn.execute(
+                """UPDATE alerts SET status = 'queued', error = ?,
+                       next_attempt_at = ? WHERE id = ?""",
+                (error, now + delay, alert_id),
+            )
+            return "queued"
+
+    def release(self, alert_id: str, error: str) -> None:
+        """
+        Put an alert back WITHOUT using up an attempt. For provider outages:
+        the alert did nothing wrong, the LLM service was unavailable.
+        """
+        with self.conn:
+            self.conn.execute(
+                """UPDATE alerts SET status = 'queued', worker = NULL,
+                       attempts = MAX(attempts - 1, 0), error = ?
+                   WHERE id = ?""",
+                (error, alert_id),
+            )
+
+    def recover_interrupted(self) -> int:
+        """
+        At startup: anything still 'processing' belonged to a worker that
+        died (crash, Ctrl+C mid-alert). Put it back in the queue.
+        Safe because this pipeline runs as a single process.
+        """
+        with self.conn:
+            cur = self.conn.execute(
+                "UPDATE alerts SET status = 'queued', worker = NULL "
+                "WHERE status = 'processing'"
+            )
+        return cur.rowcount
+
+    # ── reading ──────────────────────────────────────────────────
+
+    def get(self, alert_id: str) -> sqlite3.Row | None:
+        return self.conn.execute(
+            "SELECT * FROM alerts WHERE id = ?", (alert_id,)
+        ).fetchone()
+
+    def stats(self) -> dict:
+        """Counts per status plus the two numbers that say 'are we keeping up?'."""
+        counts = dict(self.conn.execute(
+            "SELECT status, COUNT(*) FROM alerts GROUP BY status"
+        ).fetchall())
+        now = time.time()
+        oldest = self.conn.execute(
+            "SELECT MIN(received_at) FROM alerts WHERE status = 'queued'"
+        ).fetchone()[0]
+        # time from ingest to a triage decision, for alerts the graph handled
+        latencies = [r[0] for r in self.conn.execute(
+            """SELECT finished_at - received_at FROM alerts
+               WHERE finished_at IS NOT NULL AND started_at IS NOT NULL
+               ORDER BY finished_at DESC LIMIT 100"""
+        ).fetchall()]
+        latencies.sort()
+        return {
+            "counts": counts,
+            "oldest_waiting_s": round(now - oldest, 1) if oldest else 0.0,
+            "p50_latency_s": round(latencies[len(latencies) // 2], 1) if latencies else None,
+        }
+
+
+def load_live_history(path: Path = DEFAULT_QUEUE_PATH) -> list[dict]:
+    """Every alert ingested so far, as raw dicts. Empty if nothing ran yet."""
+    if not path.exists():
+        return []
+    conn = sqlite3.connect(f"file:{path}?mode=ro", uri=True, timeout=30)
+    try:
+        return [json.loads(r[0]) for r in conn.execute("SELECT raw FROM alerts")]
+    except sqlite3.OperationalError:     # file exists but no table yet
+        return []
+    finally:
+        conn.close()

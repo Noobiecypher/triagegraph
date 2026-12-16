@@ -6,65 +6,13 @@ Whether the LLM's judgments are any good is a job for evals (Day 10).
 """
 import sqlite3
 
-import pytest
 from langgraph.checkpoint.memory import InMemorySaver
 from langgraph.checkpoint.sqlite import SqliteSaver
 from langgraph.types import Command
 
 import triagegraph.graph_nodes as nodes
 from triagegraph.graph import build_graph, thread_config
-from triagegraph.models import Classification, ProposedAction
-
-BRUTE_FORCE = {
-    "id": "bf-1",
-    "timestamp": "2026-10-18T09:15:00Z",
-    "source": "ssh",
-    "event_type": "brute_force",
-    "source_ip": "203.0.113.9",
-    "username": "admin",
-    "message": "47 failed SSH logins followed by 1 success",
-    "details": {"failed_attempts": 47},
-}
-
-NORMAL = {
-    "id": "n-1",
-    "timestamp": "2026-10-18T09:20:00Z",
-    "source": "auth",
-    "event_type": "normal_activity",
-    "source_ip": "10.0.0.15",
-    "username": "priya",
-    "message": "Routine failed login, correct password on retry",
-    "details": {"failed_attempts": 1},
-}
-
-VERDICTS = {
-    "brute_force":     Classification(severity="high", category="brute_force",
-                                      confidence=0.9, reasoning="fake"),
-    "normal_activity": Classification(severity="low", category="normal_activity",
-                                      confidence=0.95, reasoning="fake"),
-}
-
-
-@pytest.fixture
-def fake_llm(monkeypatch):
-    """Replace every LLM-backed function the nodes call."""
-    calls = {"propose": 0}
-
-    monkeypatch.setattr(nodes, "classify_alert",
-                        lambda alert: VERDICTS[alert.event_type])
-    monkeypatch.setattr(nodes, "enrich_and_classify",
-                        lambda alert, prelim, cands: (VERDICTS[alert.event_type], []))
-    monkeypatch.setattr(nodes, "search_attack", lambda q, k: [
-        {"technique_id": "T1110", "technique_name": "Brute Force",
-         "tactic": "credential-access", "url": "", "distance": 0.9, "snippet": ""},
-    ])
-
-    def fake_propose(state):
-        calls["propose"] += 1
-        return ProposedAction(action="block_ip", target=state["source_ip"],
-                              rationale="fake")
-    monkeypatch.setattr(nodes, "propose_response", fake_propose)
-    return calls
+from tests.fakes import BRUTE_FORCE, NORMAL
 
 
 def test_low_confident_alert_auto_closes(fake_llm):

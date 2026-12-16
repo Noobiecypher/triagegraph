@@ -92,7 +92,7 @@ def open_graph(db_path: Path = DEFAULT_DB_PATH):
     when you are done.
     """
     db_path.parent.mkdir(parents=True, exist_ok=True)
-    conn = sqlite3.connect(str(db_path), check_same_thread=False)
+    conn = sqlite3.connect(str(db_path), check_same_thread=False, timeout=30)
     return build_graph(SqliteSaver(conn)), conn
 
 

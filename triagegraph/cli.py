@@ -17,6 +17,7 @@ from pathlib import Path
 
 from langgraph.types import Command
 from triagegraph.graph import open_graph, thread_config
+from triagegraph.realtime.queue import AlertQueue, DEFAULT_QUEUE_PATH
 
 ALERTS_PATH = Path(__file__).parent.parent / "data" / "alerts_60.json"
 
@@ -78,9 +79,24 @@ def cmd_review(graph, args) -> None:
         config,
     )
     values = graph.get_state(config).values
+    _update_live_queue(args.alert_id, values)
     print(_summary(values))
     if values.get("execution_result"):
         print(values["execution_result"])
+
+
+def _update_live_queue(alert_id: str, values: dict) -> None:
+    """If the real-time pipeline queued this alert, record the decision there too."""
+    if not DEFAULT_QUEUE_PATH.exists():
+        return
+    queue = AlertQueue(DEFAULT_QUEUE_PATH)
+    try:
+        if queue.get(alert_id):
+            note = values.get("reviewer_note") or "no note"
+            queue.finish(alert_id, values["status"],
+                         f"human {values['status']}: {note}")
+    finally:
+        queue.close()
 
 
 def main() -> None:

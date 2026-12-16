@@ -4,12 +4,14 @@ from pathlib import Path
 from langchain_core.tools import tool
 from triagegraph.models import Alert
 from triagegraph.attack_index import search_attack
+from triagegraph.realtime.queue import DEFAULT_QUEUE_PATH, load_live_history
 
 
 # ---- data paths -----------------------------------------------------------
 
 THREAT_FEED_PATH = Path(__file__).parent.parent / "data" / "threat_feed.json"
 ALERTS_PATH = Path(__file__).parent.parent / "data" / "alerts_60.json"
+LIVE_QUEUE_PATH = DEFAULT_QUEUE_PATH   # alerts seen by the real-time pipeline
 
 # ----- MITRE ATT&CK lookup table -------------------------------------------
 # real framework used by security teams worldwide
@@ -99,8 +101,9 @@ def search_past_incidents(
     Do not set exclude_alert_id or before: the system fills them in automatically.
     """
 
-    raw = json.loads(ALERTS_PATH.read_text())
-    alerts = [Alert.model_validate(a) for a in raw]
+    # history = the historical batch file plus everything ingested live
+    raw = json.loads(ALERTS_PATH.read_text()) + load_live_history(LIVE_QUEUE_PATH)
+    alerts = list({a.id: a for a in map(Alert.model_validate, raw)}.values())
 
     # only alerts strictly earlier than this moment count as "past"
     cutoff = _as_utc(datetime.fromisoformat(before)) if before else None
