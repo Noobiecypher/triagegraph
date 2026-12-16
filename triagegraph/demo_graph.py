@@ -1,6 +1,6 @@
 """
 Manual test: run 2 alerts through the full graph and print state at the end.
-Run with: python -m triagegraph.test_graph
+Run with: python -m triagegraph.demo_graph
 """
 import json
 from pathlib import Path

@@ -37,7 +37,7 @@ USERNAMES = ["admin", "root", "abhinav", "priya", "ganesh", "deploy", "ubuntu"]
 # appear more often than rare ones
 
 def _brute_force(ts: datetime) -> dict:
-    attempts = random.randint(0,200)
+    attempts = random.randint(20, 200)  # brute force needs real volume
     return {
             "id": str(uuid.uuid4()),
             "timestamp": ts.isoformat().replace("+00:00", "Z"), #Z is to indicaste that the timestamp is in UTC(coordinated Universal Time)

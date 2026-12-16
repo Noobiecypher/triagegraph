@@ -10,6 +10,9 @@ TOOL_REGISTRY = {
     "map_to_mitre": map_to_mitre,
 }
 
+# safety cap: the model gets at most this many rounds of tool use per alert
+MAX_TOOL_ROUNDS = 5
+
 SYSTEM_PROMPT = """You are a security analyst enriching alerts before triage.
 
 For every alert you receive, you MUST use the available tools to:
@@ -26,16 +29,51 @@ After gathering this information, provide a final Classification with:
 Do not guess. Use the tools first, then reason from what they return."""
 
 
-def enrich_and_classify(alert: Alert) -> tuple[Classification, list[dict]]:
+def _trusted_args(alert: Alert) -> dict[str, dict]:
+    """
+    Arguments the SYSTEM stamps onto tool calls, overriding anything the
+    model supplied. The model chooses which tool to call and with what
+    search terms, but never which alert to exclude or what counts as "past".
+    """
+    return {
+        "search_past_incidents": {
+            "exclude_alert_id": str(alert.id),
+            "before": alert.timestamp.isoformat(),
+        },
+    }
+
+
+def enrich_and_classify(
+    alert: Alert,
+    preliminary: dict | None = None,
+) -> tuple[Classification, list[dict]]:
     """
     Run the tool-calling loop for one alert.
-    Returnsthe final Classification and a log of every tool call made.
+    Returns the final Classification and a log of every tool call made.
+
+    preliminary (optional): the first-pass verdict, as a dict with keys
+    severity, category, confidence, reasoning. It is shown to the model
+    as a hint that was made WITHOUT tool evidence.
     """
     llm = get_llm()
     llm_with_tools = llm.bind_tools(ALL_TOOLS)
     structured_llm = llm.with_structured_output(Classification)
 
-    #build the initial message
+    trusted = _trusted_args(alert)
+
+    # optional hint from the first-pass classifier
+    preliminary_text = ""
+    if preliminary:
+        preliminary_text = f"""
+    Preliminary assessment from a first-pass classifier. It was made WITHOUT
+    tool evidence, so revise it if the tool results disagree:
+    - Severity: {preliminary.get('severity')}
+    - Category: {preliminary.get('category')}
+    - Confidence: {preliminary.get('confidence')}
+    - Reasoning: {preliminary.get('reasoning')}
+    """
+
+    # build the initial message
     human_message = HumanMessage(content=f"""
     Alert to enrich and classify:
     - ID: {alert.id}
@@ -45,15 +83,17 @@ def enrich_and_classify(alert: Alert) -> tuple[Classification, list[dict]]:
     - Username: {alert.username or 'unknown'}
     - Message: {alert.message}
     - Details: {str(alert.details)}
+    {preliminary_text}
     """)
 
     messages = [SystemMessage(content=SYSTEM_PROMPT), human_message]
     tool_call_log: list[dict] = []
 
     # --- tool calling loop --------------------------------------------------
-    # keep going until the LLM stops asking for tools
+    # keep going until the LLM stops asking for tools, but never more than
+    # MAX_TOOL_ROUNDS rounds, so a confused model cannot loop forever
 
-    while True:
+    for _ in range(MAX_TOOL_ROUNDS):
         response = llm_with_tools.invoke(messages)
         messages.append(response)
 
@@ -64,13 +104,28 @@ def enrich_and_classify(alert: Alert) -> tuple[Classification, list[dict]]:
         # run each tool the LLM asked for
         for tool_call in response.tool_calls:
             tool_name = tool_call["name"]
-            tool_args = tool_call["args"]
-            tool_fn = TOOL_REGISTRY[tool_name]
+            tool_args = dict(tool_call["args"])
+            tool_fn = TOOL_REGISTRY.get(tool_name)
 
-            # actually run the tool
-            tool_result = tool_fn.invoke(tool_args)
+            # system-stamped arguments always win over whatever the model sent
+            tool_args.update(trusted.get(tool_name, {}))
 
-            #log it for visibility
+            if tool_fn is None:
+                # the model asked for a tool that does not exist:
+                # tell it so, as text, and let it recover
+                tool_result = (
+                    f"Error: unknown tool '{tool_name}'. "
+                    f"Available tools: {', '.join(TOOL_REGISTRY)}"
+                )
+            else:
+                try:
+                    # actually run the tool
+                    tool_result = tool_fn.invoke(tool_args)
+                except Exception as e:
+                    # a crashing tool should not crash the whole alert
+                    tool_result = f"Error running {tool_name}: {e}"
+
+            # log it for visibility
             tool_call_log.append({
                 "tool": tool_name,
                 "args": tool_args,

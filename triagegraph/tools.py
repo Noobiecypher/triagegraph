@@ -1,4 +1,5 @@
-import json 
+import json
+from datetime import datetime, timezone
 from pathlib import Path
 from langchain_core.tools import tool
 from triagegraph.models import Alert
@@ -24,7 +25,7 @@ MITRE_MAP: dict[str, dict] = {
         "technique_id": "T1046",
         "technique_name": "Network Service Discovery",
         "tactic": "Discovery",
-        "url": "https://attack.mitre.org/techniques/T046/",
+        "url": "https://attack.mitre.org/techniques/T1046/",
     },
     "impossible_travel": {
         "technique_id": "T1078",
@@ -53,15 +54,22 @@ MITRE_MAP: dict[str, dict] = {
 }
 
 
+# ---- helpers ---------------------------------------------------------------
+
+def _as_utc(dt: datetime) -> datetime:
+    """Treat timestamps with no timezone as UTC so they can be compared safely."""
+    return dt if dt.tzinfo else dt.replace(tzinfo=timezone.utc)
+
+
 #---- tools -----------------------------------------------------------------
 
 @tool
 def lookup_ip_reputation(ip: str) -> dict:
-    """"
+    """
     Look up the reputation of an IP address in the threat intelligence feed.
     Returns reputation, tags, risk score, and country if the IP is known.
     Returns unknown status if the IP is not in the feed.
-    Use this for any external or suspicious IP address in an alert
+    Use this for any external or suspicious IP address in an alert.
     """
     feed = json.loads(THREAT_FEED_PATH.read_text())
     if ip in feed:
@@ -76,19 +84,36 @@ def lookup_ip_reputation(ip: str) -> dict:
 
 
 @tool
-def search_past_incidents(event_type: str, username: str = "") -> list[dict]:
+def search_past_incidents(
+    event_type: str,
+    username: str = "",
+    exclude_alert_id: str = "",
+    before: str = "",
+) -> list[dict]:
     """
     Search past alerts for similar incidents.
-    Useful for determining if this is a repeat pattern or a first occurence.
+    Useful for determining if this is a repeat pattern or a first occurrence.
     Pass the event_type and optionally a username to narrow the search.
     Returns a list of matching past alerts (up to 5 most recent).
+    Do not set exclude_alert_id or before: the system fills them in automatically.
     """
 
     raw = json.loads(ALERTS_PATH.read_text())
     alerts = [Alert.model_validate(a) for a in raw]
 
+    # only alerts strictly earlier than this moment count as "past"
+    cutoff = _as_utc(datetime.fromisoformat(before)) if before else None
+
     matches = []
     for alert in alerts:
+        # never report the alert being triaged as its own "past incident"
+        if exclude_alert_id and str(alert.id) == exclude_alert_id:
+            continue
+
+        # never report alerts from the future of the one being triaged
+        if cutoff and _as_utc(alert.timestamp) >= cutoff:
+            continue
+
         type_match  = alert.event_type == event_type
         user_match  = (username == "") or (alert.username == username)
         if type_match and user_match:
@@ -105,12 +130,13 @@ def search_past_incidents(event_type: str, username: str = "") -> list[dict]:
 
     return sorted(matches, key = lambda x: x["timestamp"], reverse=True)[:5]
 
+
 @tool
 def map_to_mitre(event_type: str) -> dict:
-    """"
+    """
     Map an event type to the MITRE ATT&CK framework technique.
     Returns the technique ID, name, tactic, and reference URL.
-    Always call this to ground th eclassification in industry terminology.
+    Always call this to ground the classification in industry terminology.
     """
 
     return MITRE_MAP.get(
@@ -120,7 +146,7 @@ def map_to_mitre(event_type: str) -> dict:
             "technique_name": "Unknown technique",
             "tactic": "Unknown",
             "url": None,
-        }, 
+        },
     )
 
 # export all tools as a list for easy import elsewhere

@@ -1,5 +1,5 @@
 """Manual test: run a few alerts through the classifier and print results.
-Runt with: python -m triagegraph.test_classifier
+Run with: python -m triagegraph.demo_classifier
 """
 import json
 from pathlib import Path

@@ -1,6 +1,6 @@
 """
 Manual test: run 3 alerts through the enricher and print tool calls + result.
-Run with: python -m triagegraph.test_enricher
+Run with: python -m triagegraph.demo_enricher
 """
 import json
 from pathlib import Path
