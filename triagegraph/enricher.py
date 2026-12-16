@@ -47,6 +47,40 @@ def _trusted_args(alert: Alert) -> dict[str, dict]:
     }
 
 
+def gather_evidence(alert: Alert) -> tuple[dict, list[dict]]:
+    """
+    Direct mode: run all three tools in code, no LLM involved.
+
+    The agent prompt REQUIRES all three tools on every alert anyway, so
+    letting the model choose them adds LLM round-trips (and, on small
+    models, repeated calls) without adding judgment. Code calls each tool
+    exactly once, with the right arguments, every time.
+
+    Returns (evidence, tool_call_log), the log in the same format as the
+    agent loop's so traces look the same in either mode.
+    """
+    trusted = _trusted_args(alert)
+    calls = [
+        ("lookup_ip_reputation", "ip_reputation", {"ip": str(alert.source_ip)}),
+        ("search_past_incidents", "past_incidents",
+         {"event_type": alert.event_type, "username": alert.username or "",
+          **trusted["search_past_incidents"]}),
+        ("map_to_mitre", "mitre", {"event_type": alert.event_type}),
+    ]
+
+    evidence: dict = {}
+    log: list[dict] = []
+    for tool_name, field, args in calls:
+        try:
+            result = TOOL_REGISTRY[tool_name].invoke(args)
+            evidence[field] = result
+        except Exception as e:
+            # one broken tool must not stop triage: the LLM sees what's missing
+            result = f"Error running {tool_name}: {e}"
+        log.append({"tool": tool_name, "args": args, "result": result})
+    return evidence, log
+
+
 def enrich_and_classify(
     alert: Alert,
     preliminary: dict | None = None,

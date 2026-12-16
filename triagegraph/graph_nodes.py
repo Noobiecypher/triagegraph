@@ -1,7 +1,7 @@
 from triagegraph.graph_state import TriageState
 from triagegraph.models import Alert
 from triagegraph.classifier import classify_alert
-from triagegraph.enricher import enrich_and_classify
+from triagegraph.enricher import enrich_and_classify, gather_evidence
 from triagegraph.attack_index import search_attack
 from triagegraph.responder import propose_response
 from langgraph.types import interrupt
@@ -52,16 +52,37 @@ def retrieve_node(state: TriageState) -> dict:
     return {"attack_candidates": candidates}
 
 
+# ── node 1c: evidence (direct mode) ──────────────────────────────
+
+def evidence_node(state: TriageState) -> dict:
+    """
+    Run all three tools in code, no LLM: IP reputation, past incidents,
+    MITRE mapping. Each result lands in its own state field.
+    """
+    alert = Alert.model_validate(state["alert_raw"])
+    evidence, tool_log = gather_evidence(alert)
+    return {**evidence, "tool_call_log": tool_log}
+
+
 # ── node 2: classify ─────────────────────────────────────────────
 
 def classify_node(state: TriageState) -> dict:
     """
-    First-pass classification, made WITHOUT tool evidence.
-    Adds severity, category, confidence, and reasoning to state.
-    The enrich node receives this as a hint and may revise it.
+    Ask the LLM for severity, category, confidence, and reasoning.
+
+    Direct mode: runs AFTER evidence_node, so it judges with all the tool
+    results and ATT&CK leads in hand. One LLM call, final verdict.
+    Agent mode: runs BEFORE any tools, so it is a first-pass guess that
+    the enrich node revises.
     """
     alert = Alert.model_validate(state["alert_raw"])
-    result = classify_alert(alert)
+    evidence = {k: state[k] for k in ("ip_reputation", "past_incidents", "mitre")
+                if k in state}
+    result = classify_alert(
+        alert,
+        evidence=evidence or None,
+        attack_candidates=state.get("attack_candidates") if evidence else None,
+    )
 
     return {
         "severity":                 result.severity,

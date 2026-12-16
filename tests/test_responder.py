@@ -60,3 +60,16 @@ def test_unknown_event_type_without_index(monkeypatch):
         raise RuntimeError("no index")
     monkeypatch.setattr(tools, "search_attack", boom)
     assert map_to_mitre.invoke({"event_type": "whatever"})["match"] == "none"
+
+
+def test_blocking_an_internal_host_becomes_escalation():
+    # seen in a live run: block_ip on 10.0.0.42 for one failed login
+    p = ProposedAction(action="block_ip", target="10.0.0.42", rationale="?")
+    result = enforce_target(p, STATE)
+    assert result.action == "escalate"
+    assert "internal" in result.rationale
+
+
+def test_isolating_an_internal_host_is_allowed():
+    p = ProposedAction(action="isolate_host", target="10.0.0.42", rationale="beacon")
+    assert enforce_target(p, STATE) == p

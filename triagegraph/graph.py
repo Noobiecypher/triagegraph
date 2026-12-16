@@ -1,3 +1,4 @@
+import os
 import sqlite3
 from pathlib import Path
 
@@ -8,6 +9,7 @@ from triagegraph.graph_state import TriageState
 from triagegraph.graph_nodes import (
     normalize_node,
     retrieve_node,
+    evidence_node,
     classify_node,
     enrich_node,
     router_node,
@@ -22,12 +24,18 @@ from triagegraph.graph_nodes import (
 # where paused alerts live between runs (ignored by git via *.db)
 DEFAULT_DB_PATH = Path(__file__).parent.parent / "data" / "triage.db"
 
+# How evidence is gathered (set ENRICH_MODE in .env):
+#   direct  code runs all tools, then ONE LLM call judges     (~1-2 LLM calls)
+#   agent   the LLM decides which tools to call, in a loop    (~6 LLM calls)
+ENRICH_MODES = ("direct", "agent")
 
-def build_graph(checkpointer=None):
+
+def build_graph(checkpointer=None, mode: str | None = None):
     """
     Assemble and compile the triage graph.
 
-    START → normalize → retrieve → classify → enrich → router
+    direct: START → normalize → retrieve → evidence → classify → router
+    agent:  START → normalize → retrieve → classify → enrich   → router
         router ─ low + confident ─→ auto_close → END
                └ everything else ─→ propose_action → human_review (PAUSE)
                     human_review ─ approve ─→ execute_action → END
@@ -37,13 +45,20 @@ def build_graph(checkpointer=None):
     paused state. Without one the graph still compiles, but any alert that
     reaches human_review will raise an error.
     """
+    mode = mode or os.getenv("ENRICH_MODE", "direct")
+    if mode not in ENRICH_MODES:
+        raise ValueError(f"ENRICH_MODE={mode!r} is not one of {ENRICH_MODES}")
+
     builder = StateGraph(TriageState)
 
     # --- add nodes -----------------------------------
     builder.add_node("normalize",      normalize_node)
     builder.add_node("retrieve",       retrieve_node)
     builder.add_node("classify",       classify_node)
-    builder.add_node("enrich",         enrich_node)
+    if mode == "direct":
+        builder.add_node("evidence",   evidence_node)
+    else:
+        builder.add_node("enrich",     enrich_node)
     builder.add_node("router",         router_node)
     builder.add_node("auto_close",     auto_close_node)
     builder.add_node("propose_action", propose_action_node)
@@ -53,9 +68,14 @@ def build_graph(checkpointer=None):
     # --- add edges -----------------------------------
     builder.add_edge(START,       "normalize")
     builder.add_edge("normalize", "retrieve")
-    builder.add_edge("retrieve",  "classify")
-    builder.add_edge("classify",  "enrich")
-    builder.add_edge("enrich",    "router")
+    if mode == "direct":
+        builder.add_edge("retrieve",  "evidence")
+        builder.add_edge("evidence",  "classify")
+        builder.add_edge("classify",  "router")
+    else:
+        builder.add_edge("retrieve",  "classify")
+        builder.add_edge("classify",  "enrich")
+        builder.add_edge("enrich",    "router")
 
     # router looks at severity + confidence and branches
     builder.add_conditional_edges(

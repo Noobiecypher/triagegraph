@@ -5,6 +5,8 @@ The LLM picks an action from a closed list (see ActionType in models.py).
 Then plain Python checks the target: the model may only act on things that
 actually appear in the alert. Anything else becomes an escalation.
 """
+import ipaddress
+
 from langchain_core.prompts import ChatPromptTemplate
 from triagegraph.llm import get_llm
 from triagegraph.models import ProposedAction
@@ -13,7 +15,8 @@ SYSTEM_PROMPT = """You are a SOC analyst proposing ONE response action for a tri
 A human will approve or reject it before anything runs.
 
 Choose exactly one action:
-- block_ip: block an external IP at the firewall (target = the IP)
+- block_ip: block an EXTERNAL IP at the firewall (target = the IP; never
+  an internal/private address such as 10.x, 172.16-31.x, 192.168.x)
 - disable_account: disable a user account (target = the username)
 - reset_password: force a password reset (target = the username)
 - isolate_host: cut an internal host off the network (target = its IP)
@@ -66,24 +69,38 @@ def allowed_targets(state: dict) -> set[str]:
     return {str(e) for e in entities if e and e != "unknown"}
 
 
-def enforce_target(proposal: ProposedAction, state: dict) -> ProposedAction:
-    """
-    If the model names a target that is not in the alert (a typo, a
-    hallucination, or text an attacker planted in the log message),
-    do not trust it: turn the proposal into an escalation instead.
-    """
-    ok = allowed_targets(state) | SAFE_TARGETS.get(proposal.action, set())
-    if proposal.target in ok:
-        return proposal
+def _is_internal_ip(value: str) -> bool:
+    try:
+        return ipaddress.ip_address(value).is_private
+    except ValueError:
+        return False
+
+
+def _escalate(proposal: ProposedAction, why: str) -> ProposedAction:
     return ProposedAction(
         action="escalate",
         target="soc_tier2",
-        rationale=(
-            f"Model proposed {proposal.action} on '{proposal.target}', which "
-            f"does not appear in the alert. Escalating instead. "
-            f"Original rationale: {proposal.rationale}"
-        ),
+        rationale=(f"Model proposed {proposal.action} on '{proposal.target}', "
+                   f"{why} Escalating instead. "
+                   f"Original rationale: {proposal.rationale}"),
     )
+
+
+def enforce_target(proposal: ProposedAction, state: dict) -> ProposedAction:
+    """
+    Plain-code checks the model cannot talk its way past:
+    1. the target must appear in the alert (not a typo, a hallucination,
+       or text an attacker planted in the log message)
+    2. block_ip is for EXTERNAL addresses: firewall-blocking one of our
+       own hosts cuts off a colleague, so internal IPs get a human instead
+    Anything that fails becomes an escalation.
+    """
+    ok = allowed_targets(state) | SAFE_TARGETS.get(proposal.action, set())
+    if proposal.target not in ok:
+        return _escalate(proposal, "which does not appear in the alert.")
+    if proposal.action == "block_ip" and _is_internal_ip(proposal.target):
+        return _escalate(proposal, "which is one of our own internal hosts.")
+    return proposal
 
 
 def propose_response(state: dict) -> ProposedAction:
